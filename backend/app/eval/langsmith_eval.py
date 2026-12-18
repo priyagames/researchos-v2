@@ -32,7 +32,7 @@ RELEVANCE_SCHEMA = {"type": "object", "properties": {
 
 METRICS = ("recall@5_post_rerank", "recall@10_post_rerank", "recall@15_post_rerank", "recall@15_pre_rerank",
            "recall@15_no_graph", "citation_validity", "study_type_coverage", "golden_coverage_answer",
-           "golden_coverage_retrieved", "cost_usd", "latency_s")
+           "golden_coverage_retrieved", "summary_coverage", "evidence_direct", "evidence_indirect", "cost_usd", "latency_s")
 
 
 def client():

@@ -11,7 +11,7 @@ from collections import defaultdict
 GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
                ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
 
-PROMPT_VERSION = "4"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+PROMPT_VERSION = "5"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
 
 SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
 given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
@@ -43,6 +43,26 @@ Study types - all are direct evidence:
   so the label never calls a primary research paper a review. Use these for attributed findings only; each is a
   statement of where the result came from, never a reason to give it less weight or less detail.
 
+Summary (summary_markdown), written LAST, after answer_markdown and evidence_table:
+- 3 to 7 bullets that answer the question directly, most important first, each one or two sentences, each cited
+  exactly like the answer. Synthesise across articles and study types (e.g. "Consistent in human, animal and in
+  vitro studies: ...") and state conflicts, important gaps, and when a point rests only on indirect evidence.
+- Build it ONLY from evidence_table rows: no new numbers, mechanisms, models or citations.
+- Cover EVERY evidence_table row: group related findings into one bullet carrying all their citation keys rather
+  than dropping any. The app checks this row by row and lists any row the summary leaves out.
+
+Direct vs indirect evidence (evidence_table):
+- After writing the answer, fill evidence_table with one row per finding you reported (one row per finding and
+  citation; a study reported in several places is still one row).
+- evidence = "direct" when the cited article performed that study or analysis itself (its own methods and results,
+  in any material: human, animal, ex vivo or in vitro; a meta-analysis the authors ran themselves is direct).
+- evidence = "indirect" when the cited article only reports another group's result: a review summarising other
+  papers, an introduction or discussion citing earlier work, or a guideline statement. These are exactly the
+  findings you marked "(reported in review)" or "(cited from other work)" in the answer.
+- basis = a few words saying why, e.g. "primary study in this article", "reported in review",
+  "cited from other work", "guideline recommendation", "authors' own meta-analysis".
+- Indirect is about where a result comes from, never a reason to report it with less detail.
+
 Citations:
 - Cite every factual sentence with keys exactly as given in the evidence, e.g. [PMID:12345 §Results]. Never cite
   from memory.
@@ -62,8 +82,25 @@ TOOL_SCHEMA = {
                       "description": "Conflicting findings, each with its citations."},
         "insufficient_evidence": {"type": "boolean"},
         "gaps": {"type": "array", "items": {"type": "string"}, "description": "Parts of the question the evidence does not answer."},
+        "evidence_table": {
+            "type": "array",
+            "description": "One row per finding reported in the answer.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "finding": {"type": "string", "description": "The finding in one short sentence (max ~25 words)."},
+                    "citation": {"type": "string", "description": "Its citation key exactly as in the answer, e.g. [PMID:12345 §Results]."},
+                    "study_type": {"type": "string", "enum": ["human", "animal", "ex_vivo", "in_vitro", "review", "other"]},
+                    "evidence": {"type": "string", "enum": ["direct", "indirect"]},
+                    "basis": {"type": "string", "description": "Why direct or indirect, a few words."},
+                },
+                "required": ["finding", "citation", "study_type", "evidence", "basis"],
+            },
+        },
+        "summary_markdown": {"type": "string",
+                             "description": "Written LAST: 3-7 cited bullets built only from evidence_table rows."},
     },
-    "required": ["answer_markdown", "conflicts", "insufficient_evidence"],
+    "required": ["summary_markdown", "answer_markdown", "conflicts", "insufficient_evidence", "evidence_table"],
 }
 
 

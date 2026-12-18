@@ -218,3 +218,16 @@ details.form-section[open] > summary { margin-bottom: 12px; }
 details.usage { margin-top: 6px; }
 details.usage > summary { cursor: pointer; list-style-position: inside; }
 details.usage table { margin-top: 6px; font-size: 12px; }
+
+/* direct vs indirect evidence table under each answer */
+details.evidence { margin-top: 12px; }
+details.evidence > summary { cursor: pointer; list-style-position: inside; }
+details.evidence table { margin-top: 6px; font-size: 13px; }
+.tag.ev-direct { color: var(--good); }
+.tag.ev-indirect { color: var(--warning); }
+
+/* summary above the full answer */
+.summary { border-left: 3px solid var(--accent); border-radius: 0; padding-left: 12px; margin-bottom: 8px; }
+.summary h3 { margin: 4px 0; font-size: 14px; }
+.hint.warn { color: var(--warning); }
+.summary .also ul { margin: 4px 0 8px 18px; }

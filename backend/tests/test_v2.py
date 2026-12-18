@@ -592,3 +592,37 @@ def test_same_question_reuses_saved_entities_and_rerank_scores(svc):
     assert "[0] a new passage" in llm3.calls[0][2] and "unrelated" not in llm3.calls[0][2]  # only the new one is scored
 
 
+
+
+def test_evidence_table_keeps_grounded_rows_and_labels_direct_or_indirect():
+    from app.generation.answer import clean_evidence_table
+    rows = [
+        {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
+         "study_type": "animal", "evidence": "direct", "basis": "primary study in this article"},
+        {"finding": "SGLT2 inhibitors lowered HF hospitalisation in trials.", "citation": "[PMID:900002 §Introduction]",
+         "study_type": "human", "evidence": "Indirect", "basis": "cited from other work"},
+        {"finding": "Made-up claim.", "citation": "[PMID:111 §Results]", "study_type": "human", "evidence": "direct",
+         "basis": "x"},  # not an article the answer was given: dropped
+        {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
+         "study_type": "animal", "evidence": "direct", "basis": "dup"},  # duplicate: dropped
+        {"finding": "Cells.", "citation": "[PMID:doc_0123456789ab §Methods]", "study_type": "in vitro",
+         "evidence": "direct", "basis": "own experiment"},
+    ]
+    out = clean_evidence_table(rows, {"900002", "doc_0123456789ab"})
+    assert [(r["pmid"], r["evidence"], r["study_type"]) for r in out] == [
+        ("900002", "direct", "animal"), ("900002", "indirect", "human"), ("doc_0123456789ab", "direct", "in_vitro")]
+    assert out[1]["section"] == "Introduction"
+
+
+def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
+    from app.generation.answer import clean_evidence_table, summary_coverage_of
+    rows = clean_evidence_table([
+        {"finding": "A", "citation": "[PMID:1 §Results]", "study_type": "human", "evidence": "direct", "basis": "x"},
+        {"finding": "B", "citation": "[PMID:2 §Results]", "study_type": "animal", "evidence": "direct", "basis": "x"},
+        {"finding": "C", "citation": "[PMID:2 §Discussion]", "study_type": "review", "evidence": "indirect",
+         "basis": "cited from other work"},
+    ], {"1", "2"})
+    summary = "- A and B agree [PMID:1 §Results] [PMID:2 §results]."
+    uncovered, cov = summary_coverage_of(summary, rows)
+    assert uncovered == [2] and cov == round(2 / 3, 3)  # the Discussion finding is listed, not lost
+    assert summary_coverage_of("", []) == ([], None)

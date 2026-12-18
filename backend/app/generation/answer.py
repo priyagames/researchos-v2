@@ -64,6 +64,59 @@ class AnswerResult:
     standalone_question: str | None = None
     answer_id: str | None = None
     off_topic: bool = False
+    # one row per finding: {finding, citation, pmid, section, study_type, evidence: direct|indirect, basis}
+    evidence_table: list[dict] = field(default_factory=list)
+    evidence_summary: dict[str, int] = field(default_factory=dict)  # {"direct": n, "indirect": m}
+    summary: str = ""  # 3-7 cited bullets, validated like the answer; the full answer is unchanged
+    summary_missing_pmids: list[str] = field(default_factory=list)  # cited in the answer, not in the summary
+    # evidence_table rows (0-based) whose citation the summary does not carry: shown under the summary
+    summary_uncovered_rows: list[int] = field(default_factory=list)
+    summary_coverage: float | None = None  # covered rows / all rows
+
+
+_KEY = re.compile(r"\[PMID:([^\s\]§]+)\s*§?([^\]]*)\]")
+STUDY_TYPES = {"human", "animal", "ex_vivo", "in_vitro", "review", "other"}
+
+
+def clean_evidence_table(rows: list[dict], allowed_pmids: set[str]) -> list[dict]:
+    """Keep only rows whose citation points at an article the answer was actually given; normalise the labels.
+    A row the model cannot ground is dropped rather than shown with a made-up source."""
+    out, seen = [], set()
+    for r in rows or []:
+        m = _KEY.search(str(r.get("citation") or ""))
+        if not m or m.group(1) not in allowed_pmids:
+            continue
+        finding = " ".join(str(r.get("finding") or "").split())[:400]
+        if not finding:
+            continue
+        ev = str(r.get("evidence") or "").strip().lower()
+        ev = "indirect" if ev.startswith("indirect") else "direct"
+        st = str(r.get("study_type") or "other").strip().lower().replace(" ", "_").replace("-", "_")
+        row = {"finding": finding, "citation": m.group(0), "pmid": m.group(1), "section": m.group(2).strip(),
+               "study_type": st if st in STUDY_TYPES else "other", "evidence": ev,
+               "basis": " ".join(str(r.get("basis") or "").split())[:120]}
+        sig = (row["finding"].lower(), row["pmid"])
+        if sig not in seen:
+            seen.add(sig)
+            out.append(row)
+    return out
+
+
+def _sec(x: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (x or "").lower()).strip()
+
+
+def summary_coverage_of(summary: str, rows: list[dict]) -> tuple[list[int], float | None]:
+    """Which evidence rows the summary carries, by citation: a row counts as covered when the summary cites the same
+    article and section (or the same article, for a row without a section). Returns (uncovered row indexes,
+    coverage). Uncovered rows are shown under the summary, so no finding drops out of the short view."""
+    if not rows:
+        return [], None
+    cited = {(m.group(1), _sec(m.group(2))) for m in _KEY.finditer(summary or "")}
+    cited_pmids = {p for p, _ in cited}
+    uncovered = [i for i, r in enumerate(rows)
+                 if not ((r["pmid"], _sec(r["section"])) in cited or (not r["section"] and r["pmid"] in cited_pmids))]
+    return uncovered, round(1 - len(uncovered) / len(rows), 3)
 
 
 def fact_pseudo_chunks(facts: list[dict]) -> list[dict]:
@@ -207,6 +260,10 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
     earlier turns (as context, not evidence)."""
     t0 = time.time()
     prompt_info: dict[str, Any] = {}
+    evidence_rows: list[dict] = []
+    summary, summary_missing = "", []
+    summary_uncovered: list[int] = []
+    summary_coverage: float | None = None
     search_q = standalone or question
     with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
         r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
@@ -244,6 +301,13 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             conflicts = [validate_citations(c, r.chunks, facts)[0] for c in out.get("conflicts", [])]
             _fill_citation_meta(svc, cites)
             gaps, insufficient = list(out.get("gaps", [])), bool(out.get("insufficient_evidence"))
+            summary, s_cites, _, _ = validate_citations(out.get("summary_markdown", ""), r.chunks, facts)
+            # nothing may silently drop out: list every paper the answer cites that the summary does not
+            in_summary = {c.pmid for c in s_cites}
+            summary_missing = [p for p in dict.fromkeys(c.pmid for c in cites) if p not in in_summary] if summary else []
+            evidence_rows = clean_evidence_table(out.get("evidence_table") or [],
+                                                 {c["pmid"] for c in r.chunks} | {f.get("pmid") for f in facts})
+            summary_uncovered, summary_coverage = summary_coverage_of(summary, evidence_rows)
             if truncated:
                 gaps.append(f"This answer was cut off at the {svc.settings.answer_max_tokens}-token limit and is "
                             f"incomplete. Raise ANSWER_MAX_TOKENS to get the whole answer.")
@@ -259,7 +323,10 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             invalid_citations=invalid, citation_validity=(1 - len(invalid) / total) if total else None,
             abstract_only_pmids=sorted({c.pmid for c in cites if not c.full_text_available}),
             retrieval_mode=r.mode, latency_s=round(time.time() - t0, 2), trace_id=current_trace_id(),
-            model=svc.llm.answer_model,
+            model=svc.llm.answer_model, evidence_table=evidence_rows, summary=summary,
+            summary_missing_pmids=summary_missing, summary_uncovered_rows=summary_uncovered,
+            summary_coverage=summary_coverage,
+            evidence_summary=dict(Counter(r["evidence"] for r in evidence_rows)),
             context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
                                             "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],
             retrieval_debug={**prompt_info, "timings": r.timings, "full_article_pmids": r.full_article_pmids,

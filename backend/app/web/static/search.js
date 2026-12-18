@@ -62,6 +62,25 @@ function usageView(u, note) {
       el("td", { class: "num" }, num(v.output_tokens)), el("td", { class: "num" }, usd(v.cost_usd)))))));
 }
 
+// ---------- direct vs indirect evidence, one row per finding ----------
+function evidenceView(a) {
+  const rows = a.evidence_table || [];
+  if (!rows.length) return null;
+  const sum = a.evidence_summary || {};
+  const head = `Evidence: ${sum.direct || 0} direct · ${sum.indirect || 0} indirect`;
+  return el("details", { class: "evidence", open: true },
+    el("summary", { class: "meta" }, el("span", {}, head)),
+    el("div", { class: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "Finding"), el("th", {}, "Study type"), el("th", {}, "Evidence"),
+        el("th", {}, "Why"), el("th", {}, "Source"))),
+      el("tbody", {}, ...rows.map(r => el("tr", {},
+        el("td", { class: "title" }, r.finding),
+        el("td", {}, STUDY_LABELS[r.study_type] || r.study_type),
+        el("td", {}, el("span", { class: `tag ev-${r.evidence}` }, r.evidence === "direct" ? "Direct" : "Indirect")),
+        el("td", { class: "hint" }, r.basis || ""),
+        el("td", { class: "key" }, sourceLink(`PMID:${r.pmid}`), r.section ? ` §${r.section}` : "")))))));
+}
+
 function answerUsage(a) {
   if (a.cached) return a.original_usage ? usageView(a.original_usage, "(original answer; this view cost $0)")
     : el("div", { class: "meta usage" }, el("span", {}, "Served from history · $0"));
@@ -105,6 +124,25 @@ function notices(a) {
 function turnCard(a, i) {
   const box = el("div", { class: "answer" });
   renderAnswer(box, a.answer);
+  let summaryBox = null;
+  if (a.summary) {
+    const sb = el("div", { class: "answer" });
+    renderAnswer(sb, a.summary);
+    const more = (a.summary_missing_pmids || []);
+    const rows = a.evidence_table || [];
+    const left = (a.summary_uncovered_rows || []).map(i => rows[i]).filter(Boolean);
+    const cov = a.summary_coverage == null ? null
+      : `Summary covers ${rows.length - left.length}/${rows.length} findings in the evidence table`;
+    summaryBox = el("div", { class: "summary" }, el("h3", {}, "Summary"), sb,
+      cov ? el("p", { class: left.length ? "hint warn" : "hint" }, cov) : null,
+      left.length ? el("div", { class: "also" }, el("p", { class: "hint" }, "Also reported (not in the summary above):"),
+        el("ul", {}, ...left.map(r => el("li", {}, r.finding, " ", el("span", { class: `tag ev-${r.evidence}` },
+          r.evidence === "direct" ? "Direct" : "Indirect"), " ", sourceLink(`PMID:${r.pmid}`),
+          r.section ? ` §${r.section}` : "")))) : null,
+      more.length ? el("p", { class: "hint" }, "Also in the full answer: ",
+        ...more.flatMap((p, k) => [k ? ", " : "", sourceLink(`PMID:${p}`)])) : null,
+      el("h3", {}, "Full answer (every study)"));
+  }
   const sub = [];
   if (a.standalone_question) sub.push(`Searched as: ${a.standalone_question}`);
   if (a.asked_at) sub.push(ago(a.asked_at));
@@ -116,7 +154,7 @@ function turnCard(a, i) {
   return el("article", { class: "card turn", "aria-current": i === selected ? "true" : "false" },
     el("div", { class: "q" }, a.question),
     sub.length ? el("div", { class: "q-meta" }, sub.join(" · ")) : null,
-    box, metaLine(a), answerUsage(a), ...notices(a), actions);
+    summaryBox, box, evidenceView(a), metaLine(a), answerUsage(a), ...notices(a), actions);
 }
 
 function renderThread() {
