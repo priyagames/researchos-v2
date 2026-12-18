@@ -176,6 +176,25 @@ Scores per question (in LangSmith and in `data/reports/eval_<date>.{md,xlsx}`):
   judged by the cheap model (`EVAL_JUDGE_MODEL` to change it);
 - cost (USD, from token usage) and latency; verdict / comment columns for scientists in the workbook.
 
+### Knowledge-pack eval set (MVP 10 questions)
+
+The scientists' knowledge pack is a JSON eval file (`researchos_evals.json`, kept git-ignored in
+`data/input/` with the other question files): 10 cardiovascular questions, each with a reference framework,
+expert-chosen PMIDs, key points (required/optional, each with a short `match` phrase) and the pack's rubric.
+
+```bash
+python -m app.eval.run_eval --pack ../data/input/researchos_evals.json            # load + run only the pack
+python -m app.eval.run_eval --pack ../data/input/researchos_evals.json --questions RQ-03,RQ-08
+```
+
+Pack questions get the usual scores (recall against the expert PMIDs, key-point coverage via the `match`
+phrases, citation validity, ...) plus, in LangSmith experiments, a **rubric judge**
+(`app/eval/knowledge_pack.py`): retrieval relevance, coverage, citation correctness, evidence-type
+classification, contradiction handling and unsupported claims, each 0-2; hard fails (fabricated PMID/DOI/quote,
+current-state claims from static PDFs only, copying the reference); required key-point coverage; and
+`rubric_pass` (no hard fail, every dimension >= 1, mean >= 1.5, as set in the file). The reference answers are
+grading frameworks, not sources. The pack still requires scientists to audit every citation by hand.
+
 The /eval dashboard runs the same experiment and links to it. `--compare` accepts LLM, rerank and retrieval
 settings (`CLAUDE_MODEL`, `LLM_PROVIDER`, `GEMINI_MODEL`, `RERANK_MODEL`, `FULL_ARTICLE_TOP_N`, ...) but not
 `EMBED_*`, which would need re-ingestion. Answers are cached: a rerun only pays for questions whose question,

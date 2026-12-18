@@ -12,6 +12,7 @@ Per question:
 With LANGSMITH_API_KEY set, the run is a LangSmith experiment on the dataset `<LANGSMITH_PROJECT>-questions`
 (see eval/langsmith_eval.py), with the metrics above plus LLM-judge groundedness and answer relevance.
     python -m app.eval.run_eval --compare CLAUDE_MODEL=claude-sonnet-5-5   # second experiment, same dataset
+    python -m app.eval.run_eval --pack ../data/input/researchos_evals.json  # knowledge pack + 0-2 rubric judge
 Outputs data/reports/eval_<date>.md and .xlsx (one row per question, with verdict and comment columns).
 """
 from __future__ import annotations
@@ -185,7 +186,7 @@ def _mean(vals) -> float | None:
 
 
 def aggregate(rows: list[dict]) -> dict:
-    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_")) or k in
+    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_", "rubric_")) or k in
             ("citation_validity", "study_type_coverage", "latency_s", "cost_usd")] if rows else []
     agg = {k: _mean(r.get(k) for r in rows) for k in keys}
     agg["questions"] = len(rows)
@@ -263,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-variants", action="store_true", help="skip the without-graph retrieval run")
     p.add_argument("--load", action="store_true", help="load questions from QUESTIONS_FILE (+ GOLDEN_FILE) first")
     p.add_argument("--golden", default=None, help="expected-answers PDF or text (default GOLDEN_FILE)")
+    p.add_argument("--pack", default=None, metavar="JSON",
+                   help="load a knowledge-pack eval set (e.g. data/input/researchos_evals.json) and run only its "
+                        "questions; adds the pack's 0-2 rubric judge in LangSmith experiments")
     p.add_argument("--retrieval-only", action="store_true",
                    help="no Claude answers: recall + golden coverage of the retrieved evidence (cheap tuning runs)")
     p.add_argument("--answer-model", default=None, help="override the answer model for this run")
@@ -282,7 +286,13 @@ def main(argv: list[str] | None = None) -> int:
         from .questions import load_questions_into_db
         print(load_questions_into_db(svc, s.questions_file, s.questions_sheet, s.articles_excel,
                                      golden_file=a.golden or s.golden_file))
-    qs = list(svc.db[mongo.EVAL_QUESTIONS].find({}).sort("source_row", 1))
+    pack = None
+    if a.pack:
+        from .knowledge_pack import load_pack_into_db
+        loaded = load_pack_into_db(svc, a.pack)
+        pack = loaded["pack"]
+        print(loaded)
+    qs = list(svc.db[mongo.EVAL_QUESTIONS].find({"pack": pack} if pack else {}).sort("source_row", 1))
     if a.questions:
         want = {x.strip() for x in a.questions.split(",")}
         qs = [q for q in qs if q["q_id"] in want]
@@ -302,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
                 "rerank_model": rs.effective_rerank_model if rs.rerank_backend == "llm" else "none",
                 "rerank_top_k": rs.rerank_top_k, "retrieve_candidates": rs.retrieve_candidates,
                 "max_chunks_per_article": rs.max_chunks_per_article,
-                "golden_key_points": any(q.get("golden_key_points") for q in qs),
+                "golden_key_points": any(q.get("golden_key_points") for q in qs), "pack": pack,
                 "ground_truth": qs[0].get("ground_truth", "none") if has_gt else "none"}
         ask = http_ask(a.api) if a.api else in_process_ask(use_cache=not a.no_cache, svc=run_svc)
         if use_ls:

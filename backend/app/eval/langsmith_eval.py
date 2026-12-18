@@ -8,6 +8,7 @@
     recall@5/10/15 (after rerank) against expected PMIDs / doc ids, citation validity, study-type coverage,
     golden key-point coverage, abstract-only reliance, cost and latency (from the row), and two LLM-judge
     scores: groundedness (is every claim supported by the retrieved evidence) and answer relevance.
+    Knowledge-pack questions (eval/knowledge_pack.py) are also scored on the pack's 0-2 rubric (rubric_*).
   It returns the rows (same shape as evaluate(), for the review workbook) and the experiment URL.
 The judge uses the cheap extraction model of the active provider unless EVAL_JUDGE_MODEL is set.
 """
@@ -57,7 +58,11 @@ def push_dataset(questions: list[dict], settings, ls=None) -> str:
         inputs = {"q_id": q["q_id"], "question": q["question"]}
         outputs = {"expected_pmids": q.get("expected_pmids") or [], "golden_key_points": q.get("golden_key_points") or [],
                    "expected_study_types": q.get("expected_study_types") or []}
+        if q.get("pack"):  # knowledge-pack questions also carry the reference framework and key points
+            outputs |= {"reference_answer": q.get("reference_answer") or "", "key_points": q.get("pack_key_points") or []}
         meta = {"q_id": q["q_id"], "category": q.get("category")}
+        if q.get("pack"):
+            meta |= {"pack": q["pack"], "tags": q.get("tags") or []}
         ex = existing.get(q["q_id"])
         if ex is None:
             new.append({"inputs": inputs, "outputs": outputs, "metadata": meta})
@@ -129,6 +134,11 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
                    raw.get("_evidence_text", "")),
             _judge(llm, judge_model, "answer_relevance", out.get("question", ""), out.get("answer", ""), ""),
         ) if r]
+        q = by_id.get(out.get("q_id"), {})
+        if q.get("pack"):  # knowledge-pack rubric: six dimensions 0-2, hard fails, required key points, pass
+            from .knowledge_pack import rubric_judge
+            res += rubric_judge(llm, judge_model, q, out.get("answer", ""), raw.get("citations") or [],
+                                raw.get("_evidence_text", ""))
         return {"results": res}
 
     evaluators: list[Any] = [metrics]
@@ -142,7 +152,7 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
     for r in results:
         row = dict(r["run"].outputs or {})
         for er in (r.get("evaluation_results") or {}).get("results", []):
-            if er.key in ("groundedness", "answer_relevance") and er.score is not None:
+            if (er.key in ("groundedness", "answer_relevance") or er.key.startswith("rubric_")) and er.score is not None:
                 row[er.key] = er.score
         rows.append(row)
     rows.sort(key=lambda x: order.get(x.get("q_id"), 1e9))
