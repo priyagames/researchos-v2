@@ -125,7 +125,15 @@ class Ingestor:
         pmcid = f["pmcid"] or t.pmcid
         art: ParsedArticle | None = None
         source = "none"
-        if pmcid and f["is_open_access"]:
+        own_id = next((i for i in (pmid, t.pmid, t.pmcid) if pdf_store.is_own_upload(self.svc.db, i)), None)
+        if own_id:  # you uploaded this paper yourself: PubMed gives the metadata, YOUR PDF gives the text
+            pdf_store.rekey_document(self.svc.db, own_id, pmid)
+            from .pdf_parser import parse_pdf
+            title = f["title"] or (pdf_store.document_meta(self.svc.db, pmid) or {}).get("title") or ""
+            art, source = parse_pdf(pdf_store.path_for(self.svc.db, self.s.pdf_dir, pmid), title), "user_pdf"
+            if not art.blocks:
+                raise ValueError("no text found in the PDF (scanned images are not OCR'd)")
+        if art is None and pmcid and f["is_open_access"]:
             xml = epmc.fulltext_xml(pmcid, pmid)
             if xml:
                 art, source = parse_jats(xml), "europepmc"
@@ -152,7 +160,8 @@ class Ingestor:
             "_id": pmid, "pmid": pmid, "pmcid": pmcid, "doi": f["doi"] or t.doi, "title": art.title,
             "abstract": art.abstract, "journal": f["journal"] or art.journal, "year": f["year"] or art.year,
             "authors": f["authors"] or art.authors, "mesh_terms": f["mesh_terms"], "pub_types": f["pub_types"],
-            "study_types": study_types, "full_text_available": full, "full_text_source": source, "source": "europepmc",
+            "study_types": study_types, "full_text_available": full, "full_text_source": source,
+            "source": "upload" if own_id else "europepmc",
             "license": lic, "source_row": t.source_row, "source_link": t.source_link, "question_ids": t.question_ids,
             "ingest_status": "parsed", "ingest_version": INGEST_VERSION, "error": None, "updated_at": now(),
         }

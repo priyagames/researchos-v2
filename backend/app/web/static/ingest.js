@@ -140,7 +140,8 @@ async function loadDocuments() {
       el("p", { class: "hint" }, `${documents.length} document${documents.length === 1 ? "" : "s"}`),
       ...documents.map(d => el("div", { class: "row pdf-row" },
         el("span", {}, d.title || d.name),
-        el("span", { class: "hint" }, `${d.name} · ${d.doc_id} · ${fmt(d.chunks)} chunks`),
+        el("span", { class: "hint" }, `${d.doc_id.startsWith("doc_") ? d.doc_id + " (no PMID found)"
+          : (d.doc_id.startsWith("PMC") ? "" : "PMID ") + d.doc_id} · ${d.name} · ${fmt(d.chunks)} chunks`),
         el("span", { class: d.status === "failed" ? "tag err" : "tag", title: d.error || "" }, d.status),
         el("button", { type: "button", class: "link", title: "Delete this document everywhere (MongoDB, embeddings, graph)",
           onclick: async (ev) => {
@@ -159,7 +160,9 @@ $("doc-form").addEventListener("submit", async (ev) => {
   await action(btn, msg, async () => {
     const r = await api("/api/uploads/documents", { method: "POST", form: new FormData(ev.target) });
     const ok = r.results.filter(x => x.ok), bad = r.results.filter(x => !x.ok);
-    const parts = [`${ok.length} PDF${ok.length === 1 ? "" : "s"} stored, estimated ${money(r.estimated_cost_usd)} to ingest`];
+    const withPmid = ok.filter(x => x.pmid).length;
+    const parts = [`${ok.length} PDF${ok.length === 1 ? "" : "s"} stored (${withPmid} matched to a PMID), `
+      + `estimated ${money(r.estimated_cost_usd)} to ingest`];
     if (r.job_id) parts.push("ingestion job started (see Jobs below)");
     if (bad.length) parts.push(`${bad.length} skipped: ` + bad.map(b => `${b.name} (${b.reason})`).join("; "));
     ev.target.reset();

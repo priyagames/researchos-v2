@@ -304,7 +304,33 @@ def test_own_pdf_upload_ingests_without_pubmed_and_can_be_deleted(client, svc): 
     assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id}) == 0
     assert any("DETACH DELETE" in w[0] for w in svc.fake_graph.writes)
     assert client.delete(f"/api/documents/{doc_id}", headers=AUTH).status_code == 404
-    assert client.delete("/api/documents/123456", headers=AUTH).status_code == 400
+    assert client.delete("/api/documents/123456", headers=AUTH).status_code == 404  # not an upload of yours
+    assert client.delete("/api/documents/not-an-id", headers=AUTH).status_code == 400
+
+
+def test_own_pdf_with_a_pmid_is_filed_and_cited_by_pmid(client, svc, monkeypatch):  # noqa: F811
+    """Your PDF of PubMed article 900002: id = PMID, metadata from PubMed, text from YOUR PDF (not PMC's XML)."""
+    from app.db import mongo
+    from app.ingestion import pdf_store
+    data = _real_pdf("Some first line of the PDF that is not the real title")
+    # uploaded once under an unhelpful name -> doc_ id
+    first = client.post("/api/uploads/documents", headers=AUTH, data={"ingest_now": "false"},
+                        files=[("files", ("scan.pdf", data, "application/pdf"))]).json()
+    assert first["doc_ids"] == [pdf_store.doc_id_for(data)]
+    # the same file named by its PMID -> filed as 900002 and the doc_ copy is replaced
+    r = client.post("/api/uploads/documents", headers=AUTH,
+                    files=[("files", ("900002.pdf", data, "application/pdf"))]).json()
+    assert r["doc_ids"] == ["900002"] and r["results"][0]["identified_by"] == "file name"
+    assert wait_job(client, r["job_id"])["status"] == "done"
+    art = svc.db[mongo.ARTICLES].find_one({"_id": "900002"})
+    assert art["title"].startswith("Synthetic study: empagliflozin")       # PubMed metadata
+    assert art["journal"] == "Synthetic Journal of Cardiology" and art["year"] == 2024
+    assert art["full_text_source"] == "user_pdf" and art["source"] == "upload"  # but YOUR text, not PMC XML
+    assert all(c["chunk_id"].startswith("900002:") for c in svc.db[mongo.CHUNKS].find({"pmid": "900002"}))
+    ids = [d["doc_id"] for d in client.get("/api/documents", headers=AUTH).json()["documents"]]
+    assert ids == ["900002"]
+    assert client.delete("/api/documents/900002", headers=AUTH).status_code == 200
+    assert svc.db[mongo.ARTICLES].count_documents({"_id": "900002"}) == 0
 
 
 def test_ingest_without_a_workbook_is_a_clear_400(client):  # noqa: F811

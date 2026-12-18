@@ -30,8 +30,9 @@
       <div class="card">
         <div class="form-section">
           <h2>Your own PDFs</h2>
-          <p class="hint">Any PDF, no PMID needed. Each file becomes a document, is parsed into sections, chunked,
-            embedded and added to the graph in one job. The same file uploaded again updates the same document.</p>
+          <p class="hint">Any PDF. When its PMID can be found (file named <code>&lt;PMID&gt;.pdf</code>, a PMID printed in
+            the PDF, or its DOI) it is filed and cited by PMID with PubMed's title, journal and year; the text always
+            comes from your PDF. Otherwise it gets an id <code>doc_…</code>. Uploading the same paper again updates it.</p>
           <form id="doc-form">
             <label>PDF files (up to 50, 40 MB each)
               <input type="file" name="files" accept=".pdf,application/pdf" multiple required>

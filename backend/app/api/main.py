@@ -359,10 +359,13 @@ def create_app(svc: Services | None = None, password: str | None = None, require
     # ---------- standalone documents: any PDF, no PMID needed ----------
     @app.post("/api/uploads/documents")
     async def upload_documents(files: list[UploadFile] = File(...), ingest_now: bool = Form(True)):
-        """Your own PDFs. Each becomes a document `doc_<sha256[:12]>` (same file = same id) and, unless
-        ingest_now=false, one job parses, chunks, embeds and graphs all of them. Nothing is looked up in PubMed."""
+        """Your own PDFs. Each is filed under its PMID when one can be found (file named <PMID>.pdf or
+        <PMCID>.pdf, a PMID printed in the PDF, or its DOI resolved through NCBI): PubMed then supplies the
+        title, journal, year and MeSH terms, and the text still comes from your PDF. A PDF with no PMID becomes
+        a document `doc_<sha256[:12]>`. Unless ingest_now=false, one job parses, chunks, embeds and graphs them."""
         from ..ingestion import pdf_store
         from ..ingestion.estimate import estimate_pdf
+        from ..ingestion.pipeline import Ingestor
         if len(files) > 50:
             raise HTTPException(400, "upload at most 50 PDFs at a time")
         out = []
@@ -375,8 +378,17 @@ def create_app(svc: Services | None = None, password: str | None = None, require
             if len(raw) > MAX_PDF:
                 out.append({"name": name, "ok": False, "reason": f"larger than {MAX_PDF // (1024 * 1024)} MB"})
                 continue
-            doc_id, title = pdf_store.save_document(svc.db, raw, name)
-            out.append({"name": name, "ok": True, "doc_id": doc_id, "title": title,
+            try:
+                pmid, how = pdf_store.identify(name, raw, svc.resolver)
+            except Exception as exc:  # NCBI unreachable: still accept the PDF, just without a PMID
+                pmid, how = None, f"PMID lookup failed ({type(exc).__name__})"
+            sha_id = pdf_store.doc_id_for(raw)
+            if pmid and pdf_store.is_own_upload(svc.db, sha_id) and not runner.busy:
+                Ingestor(svc).delete_document(sha_id)  # same file uploaded earlier without a PMID: replace it
+            doc_id, title = pdf_store.save_document(svc.db, raw, name, doc_id=pmid,
+                                                    identified_by=how if pmid else "")
+            out.append({"name": name, "ok": True, "doc_id": doc_id, "pmid": pmid, "title": title,
+                        "identified_by": how if pmid else f"no PMID ({how})",
                         "estimated_cost_usd": estimate_pdf(raw, svc.settings)})
         ids = list(dict.fromkeys(r["doc_id"] for r in out if r.get("ok")))
         job_id = None
@@ -401,8 +413,10 @@ def create_app(svc: Services | None = None, password: str | None = None, require
     def delete_document(doc_id: str):
         from ..ingestion import pdf_store
         from ..ingestion.pipeline import Ingestor
-        if not pdf_store.is_doc_id(doc_id):
-            raise HTTPException(400, "not a document id")
+        if not PMID_RE.match(doc_id):
+            raise HTTPException(400, "not a document id or PMID")
+        if not pdf_store.is_own_upload(svc.db, doc_id) and not pdf_store.is_doc_id(doc_id):
+            raise HTTPException(404, "no uploaded PDF with that id (workbook articles are not deleted here)")
         if runner.busy:
             raise HTTPException(409, "a job is running; delete once it has finished")
         out = Ingestor(svc).delete_document(doc_id)

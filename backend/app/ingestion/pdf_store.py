@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 UPLOADS = "uploads"
 KIND = "article_pdf"          # a PDF attached to a PubMed article (PMID / PMCID)
-DOC_KIND = "document_pdf"     # a standalone PDF with no PMID, ingested as its own document (id doc_<sha256[:12]>)
+DOC_KIND = "document_pdf"     # your own PDF ("Your own PDFs"): keyed by its PMID when one is found, else doc_<sha256[:12]>
 DOC_PREFIX = "doc_"
 DOC_ID = re.compile(r"^doc_[0-9a-f]{12}$")
 PMID_IN_TEXT = re.compile(r"\bPMID:?\s*(\d{7,8})\b", re.I)
@@ -118,19 +118,33 @@ def document_title(data: bytes, filename: str) -> str:
     return Path(filename or "document.pdf").stem.replace("_", " ")[:200]
 
 
-def save_document(db, data: bytes, filename: str) -> tuple[str, str]:
-    """Store a standalone PDF; returns (doc id, title)."""
+def save_document(db, data: bytes, filename: str, doc_id: str | None = None, identified_by: str = "") -> tuple[str, str]:
+    """Store one of your own PDFs under `doc_id` (its PMID/PMCID when known, else doc_<sha>); returns (id, title)."""
+    import hashlib
     from datetime import UTC, datetime
-    doc_id, title = doc_id_for(data), document_title(data, filename)
+    doc_id, title = doc_id or doc_id_for(data), document_title(data, filename)
     db[UPLOADS].replace_one({"kind": DOC_KIND, "pmid": doc_id},
                             {"kind": DOC_KIND, "pmid": doc_id, "name": Path(filename).name[:120], "title": title,
+                             "sha256": hashlib.sha256(data).hexdigest(), "identified_by": identified_by,
                              "bytes": len(data), "data": data, "created_at": datetime.now(UTC)}, upsert=True)
     return doc_id, title
+
+
+def is_own_upload(db, article_id: str | None) -> bool:
+    return bool(article_id) and db is not None and db[UPLOADS].count_documents(
+        {"kind": DOC_KIND, "pmid": article_id}, limit=1) > 0
+
+
+def rekey_document(db, old_id: str, new_id: str) -> None:
+    """An upload found by PMCID whose article turns out to have a PMID is filed under the PMID."""
+    if old_id != new_id and not is_own_upload(db, new_id):
+        db[UPLOADS].update_one({"kind": DOC_KIND, "pmid": old_id}, {"$set": {"pmid": new_id}})
 
 
 def stored_documents(db) -> list[dict]:
     rows = db[UPLOADS].find({"kind": DOC_KIND}, {"data": 0}).sort("created_at", -1)
     return [{"doc_id": r["pmid"], "name": r.get("name"), "title": r.get("title"), "bytes": r.get("bytes"),
+             "identified_by": r.get("identified_by") or ("" if is_doc_id(r["pmid"]) else "PMID"),
              "created_at": r.get("created_at")} for r in rows]
 
 
@@ -159,7 +173,9 @@ def path_for(db, pdf_dir: str | Path, pmid: str) -> Path | None:
         return on_disk
     if db is None:
         return None
-    doc = db[UPLOADS].find_one({"kind": DOC_KIND if is_doc_id(pmid) else KIND, "pmid": pmid})
+    # your own upload of this article wins over a PDF attached to a workbook row
+    doc = db[UPLOADS].find_one({"kind": DOC_KIND, "pmid": pmid}) or (
+        None if is_doc_id(pmid) else db[UPLOADS].find_one({"kind": KIND, "pmid": pmid}))
     if not doc:
         return None
     tmp = Path(tempfile.gettempdir()) / f"researchos_v2_pdf_{pmid}.pdf"
