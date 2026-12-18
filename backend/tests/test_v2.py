@@ -79,22 +79,30 @@ class FakeGenai:
         self.models = self
 
     def embed_content(self, model, contents, config):
-        self.calls.append({"model": model, "n": len(contents), "task": config.task_type,
+        from google.genai import types
+        # like the real gemini-embedding-2: a plain list of strings is merged into ONE embedding
+        n = len(contents) if all(isinstance(c, types.Content) for c in contents) else 1
+        texts = [c.parts[0].text if isinstance(c, types.Content) else c for c in contents]
+        self.calls.append({"model": model, "n": n, "task": config.task_type, "texts": texts,
                            "dim": config.output_dimensionality})
-        return SimpleNamespace(embeddings=[SimpleNamespace(values=[float(i + 1)] * self.dim) for i in range(len(contents))])
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[float(i + 1)] * self.dim) for i in range(n)])
 
 
-def test_gemini_embedder_normalizes_batches_and_sets_task_types():
+def test_gemini_embedder_one_vector_per_text_and_task_prefixes():
+    from app.ingestion.pipeline import embed_header
     from app.models_ml.embedder import GeminiEmbedder
     fake = FakeGenai(768)
     e = GeminiEmbedder("", "gemini-embedding-2", 768, batch_size=2, client=fake)
-    vecs = e.embed(["a", "b", "c"], kind="document")
-    assert len(vecs) == 3 and all(len(v) == 768 for v in vecs)
+    doc = embed_header("A | Title", {"section": "results", "section_title": "Results"}) + "chunk text"
+    vecs = e.embed([doc, "b", "c"], kind="document")
+    assert len(vecs) == 3 and all(len(v) == 768 for v in vecs)  # 16 chunks -> 16 vectors, not 1
     assert all(math.isclose(math.sqrt(sum(x * x for x in v)), 1.0, rel_tol=1e-9) for v in vecs)
     assert [c["n"] for c in fake.calls] == [2, 1]
-    assert {c["task"] for c in fake.calls} == {"RETRIEVAL_DOCUMENT"} and {c["dim"] for c in fake.calls} == {768}
+    assert {c["task"] for c in fake.calls} == {None}  # gemini-embedding-2 takes no task_type
+    assert {c["dim"] for c in fake.calls} == {768}
+    assert fake.calls[0]["texts"] == ["title: A / Title | text: [Results] chunk text", "title: none | text: b"]
     e.embed(["question?"], kind="query")
-    assert fake.calls[-1]["task"] == "RETRIEVAL_QUERY"
+    assert fake.calls[-1]["texts"] == ["task: question answering | query: question?"]
 
 
 def test_gemini_embedder_checks_the_dimension():

@@ -1,9 +1,13 @@
 """Embeddings through the Gemini API (no self-hosted models).
 
 Backends (EMBED_BACKEND):
-- gemini: gemini-embedding-2 at EMBED_DIM (768 by default). Vectors at any size other than 3072 are not
-  normalized by the API, so every vector is L2-normalized here. Chunks use task type RETRIEVAL_DOCUMENT and
-  questions RETRIEVAL_QUERY.
+- gemini: gemini-embedding-2 at EMBED_DIM (768 by default).
+  * gemini-embedding-2 merges a plain list of inputs into ONE embedding, so every text is sent as its own
+    `Content` object to get one vector per text.
+  * It does not take `task_type`; the task goes into the text. Chunks use the document format
+    "title: {title} | text: {content}" (built by ingestion.pipeline.embed_header; plain texts get "title: none"),
+    questions use "task: question answering | query: {question}".
+  * Vectors are L2-normalized here as well (the API already normalizes truncated sizes; this is a no-op then).
 - hash: deterministic, offline; tests only, not semantically meaningful.
 
 `CachedEmbedder` (wired in services.py) stores each vector under sha256(model + dim + kind + text), so
@@ -47,7 +51,8 @@ def approx_tokens(text: str) -> int:
 
 
 class GeminiEmbedder:
-    TASK = {"document": "RETRIEVAL_DOCUMENT", "query": "RETRIEVAL_QUERY"}
+    QUERY_FORMAT = "task: question answering | query: {}"
+    DOC_FORMAT = "title: none | text: {}"
 
     def __init__(self, api_key: str, model: str, dim: int, batch_size: int = 50, client=None):
         from google.genai import types
@@ -61,14 +66,21 @@ class GeminiEmbedder:
         self._c = client
         self.dim, self.name, self.batch_size = dim, model, max(1, min(batch_size, 100))
 
+    def format(self, text: str, kind: str) -> str:
+        if kind == "query":
+            return self.QUERY_FORMAT.format(text)
+        return text if text.startswith("title: ") else self.DOC_FORMAT.format(text)
+
     def embed(self, texts, *, kind="document"):
         texts = list(texts)
         out: list[list[float]] = []
-        cfg = self._types.EmbedContentConfig(task_type=self.TASK.get(kind, "RETRIEVAL_DOCUMENT"),
-                                             output_dimensionality=self.dim)
+        types = self._types
+        cfg = types.EmbedContentConfig(output_dimensionality=self.dim)
         for i in range(0, len(texts), self.batch_size):
             batch = texts[i:i + self.batch_size]
-            resp = self._c.models.embed_content(model=self.name, contents=batch, config=cfg)
+            # one Content per text -> one embedding per text (a plain list would be merged into one embedding)
+            contents = [types.Content(parts=[types.Part.from_text(text=self.format(t, kind))]) for t in batch]
+            resp = self._c.models.embed_content(model=self.name, contents=contents, config=cfg)
             vecs = [list(e.values) for e in resp.embeddings]
             if len(vecs) != len(batch):
                 raise RuntimeError(f"{self.name} returned {len(vecs)} vectors for {len(batch)} texts")

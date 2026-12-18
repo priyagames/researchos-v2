@@ -15,7 +15,7 @@ Per article:
  2. full text: Europe PMC fullTextXML (open access) -> data/raw/<PMID>.xml, else a user PDF
     (data/input/pdfs/<PMID>.pdf), else the abstract only (full_text_available=false)
  3. parse -> classify study types -> section-aware chunks -> bulk upsert `articles` + `chunks`
- 4. batch-embed chunks ("[Title] [Section]" header + text)          -> ingest_status=embedded
+ 4. batch-embed chunks ("title: {Title} | text: [Section] " + text)          -> ingest_status=embedded
  5. Claude extraction -> normalise ids -> MERGE into Neo4j             -> ingest_status=graphed
 Failures set ingest_status=failed with the error; rerunning resumes, because every write is an upsert
 or MERGE keyed by PMID / chunk_id. An article is only re-processed when --force is given or it has not
@@ -52,9 +52,11 @@ ALL_STAGES = ("parse", "embed", "graph")
 
 
 def embed_header(title: str, chunk: dict) -> str:
-    """Context header prepended before embedding (spec §6): "[Title] [Section] "."""
+    """Context header prepended before embedding (spec §6). Written in gemini-embedding-2's document format,
+    "title: {title} | text: {content}", with the section kept at the start of the text."""
     sec = chunk.get("section_title") or chunk.get("section", "")
-    return f"[{title}] [{sec}] "
+    title = " ".join((title or "none").split()).replace("|", "/")
+    return f"title: {title} | text: [{sec}] "
 
 
 class OverCapError(RuntimeError):
@@ -188,7 +190,7 @@ class Ingestor:
             "_id": d.chunk_id, "chunk_id": d.chunk_id, "pmid": pmid, "section": d.section, "section_title": d.section_title,
             "order": d.order, "study_type": classify_chunk(d.text, d.section, study_types), "year": article["year"],
             "full_text_available": full, "text": d.text, "token_count": d.token_count,
-            "updated_at": now()} for d in drafts]  # the "[Title] [Section]" header is rebuilt at embed time
+            "updated_at": now()} for d in drafts]  # the "title: … | text: [Section]" header is rebuilt at embed time
 
     def parse_fingerprint(self) -> str:
         """Changes when the parser/chunker version or the chunk settings change, so those articles are re-parsed."""
