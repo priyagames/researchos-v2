@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..core import decisions
 from ..core.tracing import span
 from ..db import mongo
 from ..services import Services
@@ -156,7 +157,8 @@ def retrieve(svc: Services, question: str, filters: dict | None = None, use_grap
         elif s.scope_check:
             jobs["scope"] = timed("scope", lambda: scope.check(svc.llm, question, svc.db))
         if use_graph:
-            jobs["graph"] = timed("graph", lambda: graph_retrieve(question, svc.graph_read, svc.llm))
+            dc = svc.db[decisions.COLLECTION] if s.decision_cache else None
+            jobs["graph"] = timed("graph", lambda: graph_retrieve(question, svc.graph_read, svc.llm, cache=dc))
         # each task gets its own copy of the context: LangSmith nesting and the per-question cost tracker follow it
         with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="retrieve") as ex:
             futs = {k: ex.submit(contextvars.copy_context().run, fn) for k, fn in jobs.items()}

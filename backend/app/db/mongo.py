@@ -22,9 +22,10 @@ log = logging.getLogger(__name__)
 ARTICLES, CHUNKS = "articles", "chunks"
 USERS, PROJECTS, QUERIES, ANSWERS = "users", "projects", "queries", "answers"
 EVAL_QUESTIONS, EVAL_RUNS, INGEST_JOBS = "eval_questions", "eval_runs", "ingest_jobs"
-EMBED_CACHE = "embed_cache"  # sha256(model|dim|kind|text) -> vector, so the same text is never paid for twice
+EMBED_CACHE = "embed_cache"
+DECISION_CACHE = "decision_cache"  # saved question-entity and rerank decisions (core/decisions.py)  # sha256(model|dim|kind|text) -> vector, so the same text is never paid for twice
 ALL_COLLECTIONS = (ARTICLES, CHUNKS, USERS, PROJECTS, QUERIES, ANSWERS, EVAL_QUESTIONS, EVAL_RUNS, INGEST_JOBS,
-                   EMBED_CACHE)
+                   EMBED_CACHE, DECISION_CACHE)
 
 
 @lru_cache

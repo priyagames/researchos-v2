@@ -217,6 +217,7 @@ def _gemini_llm(text, finish="STOP"):
         return resp
     llm._c = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     llm.answer_model = llm.extraction_model = "gemini-x-lite"
+    llm.answer_temperature = 0.2
     return llm, seen
 
 
@@ -226,6 +227,7 @@ def test_gemini_llm_structured_json_and_errors():
     schema = {"type": "object", "properties": {"in_scope": {"type": "boolean"}}}
     assert llm.structured("sys", "q", tool_name="question_scope", schema=schema) == {"in_scope": True}
     assert seen["config"].response_mime_type == "application/json" and seen["config"].response_json_schema == schema
+    assert seen["config"].temperature == 0.0  # Gemini still takes temperature: deciding calls run at 0
     llm, _ = _gemini_llm('{"in_scope": tr', finish="MAX_TOKENS")
     with pytest.raises(OutputTruncated):
         llm.structured("sys", "q", tool_name="question_scope", schema=schema)
@@ -501,8 +503,8 @@ def test_pdfs_live_in_gridfs_so_large_files_fit(svc, tmp_path):
 
 
 def test_answer_prompt_is_kept_under_the_long_prompt_price_tier(svc):
-    """Over the limit, only the lowest-ranked extra passages are dropped; complete articles are never cut;
-    under the limit nothing changes."""
+    """Passages are dropped only on an EXACT count over the limit: lowest-ranked extra passages first, complete
+    articles never; an estimate or a failed count never drops anything."""
     from app.generation.answer import fit_prompt
     full = [{"chunk_id": f"A:results:{i}", "pmid": "A", "section": "results", "section_title": "Results",
              "full_article": True, "text": "full article text " * 200} for i in range(3)]
@@ -513,16 +515,80 @@ def test_answer_prompt_is_kept_under_the_long_prompt_price_tier(svc):
     class Counting:
         answer_model = "m"
         calls = 0
+        fail = False
 
         def count_tokens(self, system, user, **kw):
             Counting.calls += 1
-            return len(user) // 3
+            if Counting.fail:
+                raise RuntimeError("count endpoint down")
+            return len(user) // 4
 
     svc._llm = Counting()
-    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=10**6)
-    assert kept == chunks and dropped == 0 and Counting.calls == 0  # far under: no count call, nothing changes
-    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=12000)
-    assert n <= 12000 and dropped > 0 and Counting.calls > 0
+    kept, prompt, n, dropped, exact = fit_prompt(svc, "q?", chunks, [], None, None, limit=10**6)
+    assert kept == chunks and dropped == 0 and not exact and Counting.calls == 0  # far under: no count, no change
+    kept, prompt, n, dropped, exact = fit_prompt(svc, "q?", chunks, [], None, None, limit=9000)
+    assert exact and n <= 9000 and dropped > 0
     assert kept[:3] == full and kept[3:] == extra[: len(kept) - 3]  # full articles kept; lowest-ranked go first
-    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=100)
+    kept, prompt, n, dropped, exact = fit_prompt(svc, "q?", chunks, [], None, None, limit=100)
     assert kept == full and n > 100  # only full articles left: kept whole, reported over the limit
+    Counting.fail = True
+    kept, prompt, n, dropped, exact = fit_prompt(svc, "q?", chunks, [], None, None, limit=9000)
+    assert kept == chunks and dropped == 0 and not exact  # count failed: nothing removed on an estimate
+
+
+def test_claude_calls_send_no_temperature():
+    """Claude's Messages API (2026-10-21) rejects temperature/top_p/top_k on every model: none may be sent."""
+    import json
+
+    import anthropic
+    import httpx2
+
+    from app.core.llm import ClaudeLLM
+    sent: list[dict] = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        sent.append(body)
+        name = body["tools"][0]["name"]
+        return httpx2.Response(200, json={"id": "m", "type": "message", "role": "assistant", "model": body["model"],
+                                          "content": [{"type": "tool_use", "id": "t1", "name": name,
+                                                       "input": {"ok": True}}],
+                                          "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 2}})
+
+    llm = ClaudeLLM("x", "claude-haiku-5-5", "claude-haiku-5-5")
+    llm._c = anthropic.Anthropic(api_key="x", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+                                 max_retries=0)
+    llm.structured("sys", "u", tool_name="rerank_scores", schema={"type": "object"})
+    assert not {"temperature", "top_p", "top_k"} & set(sent[0])
+
+
+def test_same_question_reuses_saved_entities_and_rerank_scores(svc):
+    """Reproducibility without temperature: the deciding calls are saved and reused, across restarts too."""
+    from app.core import decisions
+    from app.models_ml.reranker import LLMReranker
+    from app.retrieval.graph_retriever import question_terms
+    store = svc.db[decisions.COLLECTION]
+
+    class Entities:
+        extraction_model = "m"
+        calls = 0
+
+        def structured(self, system, user, **kw):
+            Entities.calls += 1
+            return {"entities": [{"name": f"BMPR2-{Entities.calls}", "label": "Gene", "synonyms": []}]}
+
+    first = question_terms("What is the role of BMPR2?", Entities(), store)
+    again = question_terms("  what is the role of BMPR2 ", Entities(), store)  # same question, other spelling
+    assert first == again and Entities.calls == 1
+
+    llm = ScoringLLM({0: 2, 1: 9})
+    docs = ["unrelated", "BMPR2 signalling in PAECs"]
+    s1 = LLMReranker(llm, "m", store=store).score("What is the role of BMPR2?", docs)
+    s2 = LLMReranker(ScoringLLM({0: 9, 1: 0}), "m", store=store).score("what is the role of bmpr2", docs)
+    assert s1 == s2 and len(llm.calls) == 1  # a fresh reranker (as after a restart) reuses the saved scores
+    llm3 = ScoringLLM({0: 4})
+    s3 = LLMReranker(llm3, "m", store=store).score("What is the role of BMPR2?", docs + ["a new passage"])
+    assert [round(x, 3) for x in s3[:2]] == [round(x, 3) for x in s1[:2]]  # saved scores reused
+    assert "[0] a new passage" in llm3.calls[0][2] and "unrelated" not in llm3.calls[0][2]  # only the new one is scored
+
+

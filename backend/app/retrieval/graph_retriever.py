@@ -26,13 +26,21 @@ STOP = set("""what which how are is the of in and or for to with by on from a an
 evidence studies study research mechanism mechanisms molecular strongly associated development most between""".split())
 
 
-def question_terms(question: str, llm=None) -> list[dict]:
+def question_terms(question: str, llm=None, cache=None) -> list[dict]:
+    """cache: the decision_cache collection; the same question then always maps to the same entities."""
     if llm is not None:
+        from ..core import decisions
+        ck = decisions.key("question_entities", getattr(llm, "extraction_model", ""),
+                           decisions.norm_question(question))
+        hit = decisions.get_many(cache, [ck]).get(ck)
+        if hit:
+            return hit
         try:
             raw = llm.structured(QUESTION_SYSTEM, question, tool_name="question_entities", schema=QUESTION_SCHEMA,
                                  max_tokens=2000)
             ents = raw.get("entities") or []
             if ents:
+                decisions.put_many(cache, "question_entities", {ck: ents})
                 return ents
         except OutputTruncated as exc:
             # Entities are a list: the ones that arrived before the cut-off are still usable, unlike a truncated
@@ -49,9 +57,9 @@ def question_terms(question: str, llm=None) -> list[dict]:
 
 
 def graph_retrieve(question: str, read: Callable[..., list], llm=None, max_entities: int = 12,
-                   max_studies: int = 80, max_facts: int = 40) -> dict[str, Any]:
+                   max_studies: int = 80, max_facts: int = 40, cache=None) -> dict[str, Any]:
     with span("graph_retrieve") as sp:
-        terms = question_terms(question, llm)
+        terms = question_terms(question, llm, cache)
         names = [t["name"] for t in terms] + [s for t in terms for s in (t.get("synonyms") or [])]
         lq = queries.lucene_terms(names)
         if not lq:

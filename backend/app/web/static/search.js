@@ -85,7 +85,7 @@ function metaLine(a) {
     a.cached ? el("span", {}, "served from history") : el("span", {}, `${a.latency_s}s`),
     el("span", {}, a.model), el("span", {}, `retrieval: ${a.retrieval_mode}`),
     dbg.answer_prompt_tokens ? el("span", { title: "Input tokens of the answer call (the 100K price tier is avoided)" },
-      `answer prompt ${dbg.answer_prompt_tokens.toLocaleString()} tokens`
+      `answer prompt ${dbg.answer_prompt_tokens_exact ? "" : "≈"}${dbg.answer_prompt_tokens.toLocaleString()} tokens`
       + (dbg.passages_dropped_for_size ? ` (${dbg.passages_dropped_for_size} low-ranked passages left out to stay under the limit)` : "")
       + (dbg.answer_prompt_over_limit ? " ⚠ over the limit" : "")) : null,
     tmText && !a.cached ? el("span", {}, tmText) : null);

@@ -62,7 +62,11 @@ class Settings(BaseSettings):
     # hard ceiling on the answer call's REAL input tokens: Haiku 5.5 bills a prompt over 100K tokens at 5x the input
     # price. Only when a prompt would exceed this are the lowest-ranked extra passages dropped (full articles never)
     answer_prompt_token_limit: int = 95000
-    answer_max_tokens: int = 16000  # whole articles over a large corpus produce long answers; see OutputTruncated
+    answer_max_tokens: int = 16000
+    # Gemini only (Claude's API no longer takes temperature): deciding calls run at 0, the answer at this value
+    answer_temperature: float = 0.2
+    # reuse the question-entity and rerank decisions for a question, so it selects the same papers every run
+    decision_cache: bool = True  # whole articles over a large corpus produce long answers; see OutputTruncated
     force_tool_choice: bool = True  # 0 skips the forced-tool attempt models like Sonnet 5.5 reject (saves one 400)
     scope_check_first: bool = False  # True: off-topic check alone first (cheapest for off-topic questions, slower)
     scope_check: bool = True  # one cheap call per question: answer off-topic questions without spending a full answer

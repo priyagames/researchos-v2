@@ -45,6 +45,13 @@ class StructuredOutputMissing(RuntimeError):
         self.text = text
 
 
+def temperature_for(step: str, answer_temperature: float, default: float = 0.0) -> float:
+    """Gemini only: deciding calls run at temperature 0, the written answer at ANSWER_TEMPERATURE.
+    Claude's Messages API (version 2026-10-21) no longer accepts temperature/top_p/top_k on any model, so for Claude
+    reproducibility comes from caching the deciding calls instead (core/decisions.py)."""
+    return answer_temperature if step == "answer" else default
+
+
 class ClaudeLLM:
     def __init__(self, api_key: str, answer_model: str, extraction_model: str, max_retries: int = 5,
                  force_tool_choice: bool = True):
@@ -132,7 +139,8 @@ class GeminiLLM:
     """Gemini via the google-genai SDK. Same contract as ClaudeLLM: structured() returns a dict matching the
     schema or raises OutputTruncated / StructuredOutputMissing."""
 
-    def __init__(self, api_key: str, answer_model: str, extraction_model: str, max_retries: int = 5):
+    def __init__(self, api_key: str, answer_model: str, extraction_model: str, max_retries: int = 5,
+                 answer_temperature: float = 0.2):
         from google import genai
         from google.genai import types
         if not api_key:
@@ -143,9 +151,11 @@ class GeminiLLM:
         self._c = genai.Client(api_key=api_key, http_options=types.HttpOptions(
             retry_options=types.HttpRetryOptions(attempts=max_retries)))
         self.answer_model, self.extraction_model = answer_model, extraction_model or answer_model
+        self.answer_temperature = answer_temperature
 
     def _generate(self, name: str, model: str, system: str, user: str, max_tokens: int, schema: dict | None = None):
-        cfg = dict(system_instruction=system, max_output_tokens=max_tokens)
+        cfg = dict(system_instruction=system, max_output_tokens=max_tokens,
+                   temperature=temperature_for(name, self.answer_temperature))
         if schema is not None:
             cfg.update(response_mime_type="application/json", response_json_schema=schema)
         with generation(name, model, max_tokens=max_tokens) as gen:
@@ -201,7 +211,8 @@ def _finish(resp) -> str | None:
 
 def build_llm(s) -> LLM:
     if s.llm_provider == "gemini":
-        return GeminiLLM(s.gemini_api_key.get_secret_value(), s.answer_model, s.extraction_model)
+        return GeminiLLM(s.gemini_api_key.get_secret_value(), s.answer_model, s.extraction_model,
+                         answer_temperature=s.answer_temperature)
     return ClaudeLLM(s.anthropic_api_key.get_secret_value(), s.claude_model, s.extraction_model,
                      force_tool_choice=s.force_tool_choice)
 

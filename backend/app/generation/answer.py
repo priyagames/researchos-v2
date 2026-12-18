@@ -6,6 +6,7 @@ Invalid citations are removed from the text and reported; the validity rate is s
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections import Counter
@@ -19,6 +20,8 @@ from ..db import mongo
 from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, retrieve
 from ..services import Services
 from .prompts import SYSTEM, TOOL_SCHEMA, build_context, user_prompt
+
+log = logging.getLogger(__name__)
 
 CITE_GROUP = re.compile(r"\[(PMID:[^\]]+)\]")
 ONE_CITE = re.compile(r"PMID:\s*([A-Za-z0-9]+)\s*(?:§\s*([^;\],]+))?")
@@ -151,39 +154,50 @@ def estimate_tokens(text: str) -> int:
 
 
 def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dict], history, standalone,
-               limit: int) -> tuple[list[dict], str, int, int]:
+               limit: int) -> tuple[list[dict], str, int, int, bool]:
     """Keep the answer prompt under `limit` real input tokens, so it never crosses into Haiku 5.5's long-prompt
-    price tier. Below the limit nothing changes. Above it, the lowest-ranked passages that are NOT part of a
-    complete article are dropped, last first, until it fits; complete articles are never cut.
-    Returns (chunks, prompt, prompt_tokens, passages_dropped). The exact count (Anthropic count_tokens, free) is
-    only requested when the cheap estimate says the prompt is near the limit."""
+    price tier. Passages are dropped ONLY on an exact token count (Anthropic count_tokens, free) above the limit;
+    an estimate never removes anything. Then the lowest-ranked passages that are not part of a complete article
+    go first; complete articles are never cut.
+    Returns (chunks, prompt, prompt_tokens, passages_dropped, exact) where `exact` says whether prompt_tokens is
+    a real count or an estimate (no count was needed, or counting failed)."""
     llm = svc.llm
 
-    def count(prompt: str) -> int:
-        est = estimate_tokens(SYSTEM) + estimate_tokens(prompt) + 1500  # + tool schema
-        if est < 0.8 * limit or not hasattr(llm, "count_tokens"):
-            return est
+    def build(kept_chunks: list[dict]) -> str:
+        return user_prompt(question, build_context(kept_chunks, facts), history, standalone)
+
+    def exact_count(prompt: str) -> int | None:
+        if not hasattr(llm, "count_tokens"):
+            return None
         try:
             return llm.count_tokens(SYSTEM, prompt, model=llm.answer_model, tool_name="answer", schema=TOOL_SCHEMA)
-        except Exception:
-            return est
+        except Exception as exc:
+            log.warning("token count failed (%s); answer prompt sent without trimming", type(exc).__name__)
+            return None
 
     kept = list(chunks)
-    prompt = user_prompt(question, build_context(kept, facts), history, standalone)
-    n = count(prompt)
+    prompt = build(kept)
+    est = estimate_tokens(SYSTEM) + estimate_tokens(prompt) + 1500  # deliberately high: only decides whether to count
+    if est < 0.8 * limit:
+        return kept, prompt, est, 0, False
+    n = exact_count(prompt)
+    if n is None:
+        return kept, prompt, est, 0, False
     dropped = 0
     while n > limit:
         extra = [i for i, c in enumerate(kept) if not c.get("full_article")]
         if not extra:
-            break  # only complete articles left: keep them whole and accept the size (reported below)
-        # drop the lowest-ranked extra passages: a few at a time, scaled to how far over the limit we are
-        k = max(1, min(len(extra), (n - limit) // 400 + 1))
+            break  # only complete articles left: keep them whole and report the size
+        k = max(1, min(len(extra), (n - limit) // 600 + 1))  # roughly the passages needed to get under
         for i in sorted(extra[-k:], reverse=True):
             kept.pop(i)
         dropped += k
-        prompt = user_prompt(question, build_context(kept, facts), history, standalone)
-        n = count(prompt)
-    return kept, prompt, n, dropped
+        prompt = build(kept)
+        counted = exact_count(prompt)
+        if counted is None:
+            break
+        n = counted
+    return kept, prompt, n, dropped, True
 
 
 def answer_question(svc: Services, question: str, filters: dict | None = None, use_graph: bool = True,
@@ -205,10 +219,11 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             text, conflicts, gaps, insufficient, invalid, total, cites = (
                 "No passages in the corpus match this question.", [], [], True, [], 0, [])
         else:
-            r.chunks, prompt, prompt_tokens, dropped = fit_prompt(svc, question, r.chunks, facts, history, standalone,
-                                                                  svc.settings.answer_prompt_token_limit)
-            prompt_info = {"answer_prompt_tokens": prompt_tokens, "passages_dropped_for_size": dropped,
-                           "answer_prompt_over_limit": prompt_tokens > svc.settings.answer_prompt_token_limit}
+            r.chunks, prompt, prompt_tokens, dropped, exact = fit_prompt(
+                svc, question, r.chunks, facts, history, standalone, svc.settings.answer_prompt_token_limit)
+            prompt_info = {"answer_prompt_tokens": prompt_tokens, "answer_prompt_tokens_exact": exact,
+                           "passages_dropped_for_size": dropped,
+                           "answer_prompt_over_limit": exact and prompt_tokens > svc.settings.answer_prompt_token_limit}
             t_gen = time.time()
             with span("generate", chunks=len(r.chunks), facts=len(facts), **prompt_info):
                 truncated = False

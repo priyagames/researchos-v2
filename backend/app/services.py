@@ -56,7 +56,12 @@ class Services:
         if self._reranker is None:
             from .models_ml.reranker import build_reranker
             # share this Services' LLM, so a test or the --compare eval swaps the reranker model with it
-            self._reranker = build_reranker(self.settings, llm=self.llm if self.settings.rerank_backend == "llm" else None)
+            llm_based = self.settings.rerank_backend == "llm"
+            store = None
+            if llm_based and self.settings.decision_cache:
+                from .core.decisions import COLLECTION
+                store = self.db[COLLECTION]
+            self._reranker = build_reranker(self.settings, llm=self.llm if llm_based else None, store=store)
         return self._reranker
 
     @property
