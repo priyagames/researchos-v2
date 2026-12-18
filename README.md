@@ -153,6 +153,22 @@ A first question asked again with the same corpus, settings and model returns th
 re-ingestion or any setting change invalidates it, and `"regenerate": true` forces a fresh answer.
 History is shared by everyone who has the dashboard password (there are no per-user accounts yet).
 
+### Answer quality steps
+
+Three steps around answer generation (`app/generation/quality.py`), on by default. Each one fails open, so a
+broken step never blocks an answer.
+
+| Step | What it does | Cost / time |
+|---|---|---|
+| `ANSWER_PLAN` | splits the question into the parts a complete answer must cover; the answer reports each part's coverage | one small call, runs alongside retrieval |
+| `ASPECT_SEARCH` | a part with no evidence at all gets one targeted search (hybrid + rerank), adding up to `ASPECT_SEARCH_MAX_CHUNKS` passages | only when a part is uncovered; no LLM call |
+| `CITATION_CHECK` | checks every cited sentence, summary bullet and evidence row against the passages it cites; unsupported claims are removed and listed | parallel batches on the extraction model, ~5-10 s |
+
+Findings an article only cites from other work now go under "Reported in reviews and other work" (with their
+material in brackets); the material headings hold only studies the cited article performed. Answers carry
+`aspects` and `citation_check`; eval rows add `claims_removed`, `removed_claims` and `aspects_covered`.
+Compare with the steps off: `python -m app.eval.run_eval --pack ... --compare CITATION_CHECK=false`.
+
 ## 5. Evaluate (LangSmith)
 
 With `LANGSMITH_API_KEY` set, every LLM, embedding and rerank call is traced in the LangSmith project

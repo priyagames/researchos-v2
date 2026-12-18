@@ -6,10 +6,12 @@ Invalid citations are removed from the text and reported; the validity rate is s
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +21,7 @@ from ..core.tracing import current_trace_id, span
 from ..db import mongo
 from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, retrieve
 from ..services import Services
+from . import quality
 from .prompts import SYSTEM, TOOL_SCHEMA, build_context, user_prompt
 
 log = logging.getLogger(__name__)
@@ -72,6 +75,10 @@ class AnswerResult:
     # evidence_table rows (0-based) whose citation the summary does not carry: shown under the summary
     summary_uncovered_rows: list[int] = field(default_factory=list)
     summary_coverage: float | None = None  # covered rows / all rows
+    # the question's parts (quality.plan_aspects) with the answer's own coverage of each: {id, aspect, covered, note}
+    aspects: list[dict] = field(default_factory=list)
+    # quality.verify_citations report: {status, checked, supported, partial, removed, removed_claims, partial_claims}
+    citation_check: dict[str, Any] = field(default_factory=dict)
 
 
 _KEY = re.compile(r"\[PMID:([^\s\]§]+)\s*§?([^\]]*)\]")
@@ -207,7 +214,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dict], history, standalone,
-               limit: int) -> tuple[list[dict], str, int, int, bool]:
+               limit: int, plan: str = "") -> tuple[list[dict], str, int, int, bool]:
     """Keep the answer prompt under `limit` real input tokens, so it never crosses into Haiku 5.5's long-prompt
     price tier. Passages are dropped ONLY on an exact token count (Anthropic count_tokens, free) above the limit;
     an estimate never removes anything. Then the lowest-ranked passages that are not part of a complete article
@@ -217,7 +224,7 @@ def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dic
     llm = svc.llm
 
     def build(kept_chunks: list[dict]) -> str:
-        return user_prompt(question, build_context(kept_chunks, facts), history, standalone)
+        return user_prompt(question, build_context(kept_chunks, facts), history, standalone, plan)
 
     def exact_count(prompt: str) -> int | None:
         if not hasattr(llm, "count_tokens"):
@@ -265,8 +272,23 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
     summary_uncovered: list[int] = []
     summary_coverage: float | None = None
     search_q = standalone or question
+    s = svc.settings
+    aspects: list[dict] = []
+    check_report: dict[str, Any] = {}
     with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
-        r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
+        # the answer plan only needs the question, so it runs while retrieval runs
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ask") as ex:
+            t_plan = time.time()
+            # SCOPE_CHECK_FIRST promises an off-topic question one call only: plan after the check then
+            parallel = s.answer_plan and not (s.scope_check and s.scope_check_first and retrieval is None)
+            plan_f = (ex.submit(contextvars.copy_context().run, quality.plan_aspects, svc.llm, search_q, svc.db)
+                      if parallel else None)
+            r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
+            if plan_f is None and s.answer_plan and not r.off_topic and r.chunks:
+                plan_f = ex.submit(contextvars.copy_context().run, quality.plan_aspects, svc.llm, search_q, svc.db)
+            if plan_f is not None and not r.off_topic and r.chunks:
+                aspects = plan_f.result()
+                r.timings["plan"] = round(time.time() - t_plan, 2)
         facts = (r.graph.get("facts") or [])[:MAX_FACTS_IN_CONTEXT]
         _mark_fact_full_text(svc, facts)
         if r.off_topic:  # not a biomedical question: say so plainly instead of answering from whatever matched
@@ -276,9 +298,23 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             text, conflicts, gaps, insufficient, invalid, total, cites = (
                 "No passages in the corpus match this question.", [], [], True, [], 0, [])
         else:
+            if aspects and s.aspect_search:  # a part with no evidence at all gets one targeted search
+                missing = quality.uncovered_aspects(aspects, r.chunks)
+                if missing:
+                    t_as = time.time()
+                    try:
+                        with span("aspect_search", aspects=len(missing)):
+                            extra = quality.aspect_search(svc, missing, filters, {c["_id"] for c in r.chunks if "_id" in c},
+                                                          max_total=s.aspect_search_max_chunks)
+                        r.chunks = r.chunks + extra
+                        prompt_info["aspect_search_added"] = len(extra)
+                    except Exception as exc:
+                        log.warning("aspect search failed, answering with the first retrieval: %s", exc)
+                    r.timings["aspect_search"] = round(time.time() - t_as, 2)
             r.chunks, prompt, prompt_tokens, dropped, exact = fit_prompt(
-                svc, question, r.chunks, facts, history, standalone, svc.settings.answer_prompt_token_limit)
-            prompt_info = {"answer_prompt_tokens": prompt_tokens, "answer_prompt_tokens_exact": exact,
+                svc, question, r.chunks, facts, history, standalone, svc.settings.answer_prompt_token_limit,
+                quality.plan_prompt(aspects))
+            prompt_info |= {"answer_prompt_tokens": prompt_tokens, "answer_prompt_tokens_exact": exact,
                            "passages_dropped_for_size": dropped,
                            "answer_prompt_over_limit": exact and prompt_tokens > svc.settings.answer_prompt_token_limit}
             t_gen = time.time()
@@ -299,14 +335,25 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
                     out, truncated = exc.partial, True
             text, cites, invalid, total = validate_citations(out.get("answer_markdown", ""), r.chunks, facts)
             conflicts = [validate_citations(c, r.chunks, facts)[0] for c in out.get("conflicts", [])]
-            _fill_citation_meta(svc, cites)
             gaps, insufficient = list(out.get("gaps", [])), bool(out.get("insufficient_evidence"))
-            summary, s_cites, _, _ = validate_citations(out.get("summary_markdown", ""), r.chunks, facts)
-            # nothing may silently drop out: list every paper the answer cites that the summary does not
-            in_summary = {c.pmid for c in s_cites}
-            summary_missing = [p for p in dict.fromkeys(c.pmid for c in cites) if p not in in_summary] if summary else []
+            summary = validate_citations(out.get("summary_markdown", ""), r.chunks, facts)[0]
             evidence_rows = clean_evidence_table(out.get("evidence_table") or [],
                                                  {c["pmid"] for c in r.chunks} | {f.get("pmid") for f in facts})
+            if s.citation_check and text.strip():  # every cited claim against its own passages
+                t_chk = time.time()
+                checked, summary, evidence_rows, check_report = quality.verify_citations(
+                    svc.llm, text, summary, evidence_rows, r.chunks, facts, batch=s.citation_check_batch)
+                if checked.strip():
+                    text = checked
+                    cites = validate_citations(text, r.chunks, facts)[1]
+                r.timings["citation_check"] = round(time.time() - t_chk, 2)
+            _fill_citation_meta(svc, cites)
+            # nothing may silently drop out: list every paper the answer cites that the summary does not
+            in_summary = {c.pmid for c in validate_citations(summary, r.chunks, facts)[1]}
+            summary_missing = [p for p in dict.fromkeys(c.pmid for c in cites) if p not in in_summary] if summary else []
+            cov = {str(c.get("id")): c for c in out.get("aspect_coverage") or [] if isinstance(c, dict)}
+            aspects = [{**a, "covered": (cov.get(a["id"]) or {}).get("covered"),
+                        "note": (cov.get(a["id"]) or {}).get("note", "")} for a in aspects]
             summary_uncovered, summary_coverage = summary_coverage_of(summary, evidence_rows)
             if truncated:
                 gaps.append(f"This answer was cut off at the {svc.settings.answer_max_tokens}-token limit and is "
@@ -325,7 +372,7 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             retrieval_mode=r.mode, latency_s=round(time.time() - t0, 2), trace_id=current_trace_id(),
             model=svc.llm.answer_model, evidence_table=evidence_rows, summary=summary,
             summary_missing_pmids=summary_missing, summary_uncovered_rows=summary_uncovered,
-            summary_coverage=summary_coverage,
+            summary_coverage=summary_coverage, aspects=aspects, citation_check=check_report,
             evidence_summary=dict(Counter(r["evidence"] for r in evidence_rows)),
             context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
                                             "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],

@@ -1,0 +1,315 @@
+"""Answer quality: plan the question's parts, fill evidence gaps, and check every citation against its passage.
+
+Three steps around answer generation, each cheap, each failing open (a broken step never blocks an answer):
+
+1. Plan (ANSWER_PLAN). One small extraction-model call splits the question into the parts a complete answer must
+   cover (e.g. "monocrotaline", "Sugen/hypoxia", "compare lesions and RV remodelling"), each with a short keyword
+   phrase and a search query. It runs alongside retrieval, so it adds no wait. The answer prompt lists the parts and
+   the answer reports each part's coverage.
+
+2. Gap search (ASPECT_SEARCH). A part whose keywords appear nowhere in the retrieved evidence gets one targeted
+   search (hybrid search + rerank, no graph, no new LLM call) and its best few passages are added to the evidence.
+   Retrieval already finds most of what a question needs, so most questions skip this step entirely.
+
+3. Citation check (CITATION_CHECK). After the answer is written, every cited claim - each sentence of the answer,
+   each summary bullet, each evidence-table row - is checked against the exact passages it cites, in parallel
+   batches on the extraction model. A claim its passages do not support is removed (the sentence, bullet or row
+   goes), and the removals are reported, so the answer never shows a citation that does not back its sentence.
+   "Partly supported" claims stay. If the check itself fails, the answer is kept unchanged and marked unchecked.
+"""
+from __future__ import annotations
+
+import contextvars
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Any
+
+from ..core.tracing import span
+
+log = logging.getLogger(__name__)
+
+PLAN_CACHE = "answer_plan_cache"
+PLAN_VERSION = "1"
+
+# ------------------------------------------------------------------------------------------------- 1. plan
+
+PLAN_SYSTEM = """You plan answers for a biomedical research assistant. Split the question into the distinct parts a
+complete, expert answer must cover: each named entity, model, mechanism, comparison, population or outcome the
+question asks about, plus any comparison or distinction it asks for. 2 to 8 parts; do not invent parts the question
+does not ask for. For each part give:
+- aspect: what the answer must cover, in a short phrase;
+- keywords: 1-4 distinctive words that a passage covering it would contain (no generic words like "role",
+  "mechanism", "evidence");
+- query: a short literature-search query for that part on its own."""
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {"aspects": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+        "type": "object",
+        "properties": {"aspect": {"type": "string"}, "keywords": {"type": "string"}, "query": {"type": "string"}},
+        "required": ["aspect", "keywords", "query"]}}},
+    "required": ["aspects"],
+}
+
+
+def _clean_plan(raw: Any) -> list[dict]:
+    out = []
+    for i, a in enumerate((raw or {}).get("aspects") or [] if isinstance(raw, dict) else []):
+        if not isinstance(a, dict):
+            continue
+        aspect = " ".join(str(a.get("aspect") or "").split())[:160]
+        if not aspect:
+            continue
+        out.append({"id": f"A{len(out) + 1}", "aspect": aspect,
+                    "keywords": " ".join(str(a.get("keywords") or aspect).split())[:80],
+                    "query": " ".join(str(a.get("query") or aspect).split())[:200]})
+        if len(out) >= 8 or i > 20:
+            break
+    return out
+
+
+def plan_aspects(llm, question: str, db=None) -> list[dict]:
+    """The question's parts, cached by question text. [] on any failure (the answer is then written as before)."""
+    key = sha256(f"{PLAN_VERSION}\x1f{' '.join(question.lower().split())}".encode()).hexdigest()
+    if db is not None:
+        try:
+            hit = db[PLAN_CACHE].find_one({"_id": key})
+            if hit:
+                return hit["aspects"]
+        except Exception as exc:
+            log.debug("plan cache read failed: %s", exc)
+    try:
+        with span("answer_plan"):
+            raw = llm.structured(PLAN_SYSTEM, f"Question: {question}", tool_name="answer_plan", schema=PLAN_SCHEMA,
+                                 max_tokens=800, model=getattr(llm, "extraction_model", None))
+    except Exception as exc:
+        log.warning("answer plan failed, answering without one: %s", exc)
+        return []
+    aspects = _clean_plan(raw)
+    if aspects and db is not None:
+        try:
+            db[PLAN_CACHE].replace_one({"_id": key}, {"_id": key, "question": question, "aspects": aspects,
+                                                      "created_at": datetime.now(UTC)}, upsert=True)
+        except Exception as exc:
+            log.debug("plan cache write failed: %s", exc)
+    return aspects
+
+
+def plan_prompt(aspects: list[dict]) -> str:
+    if not aspects:
+        return ""
+    lines = "\n".join(f"- {a['id']}: {a['aspect']}" for a in aspects)
+    return ("\n\nParts of the question a complete answer must cover (cover every one that the evidence supports, "
+            "give each a clear place in the answer, and list any part the evidence does not support in gaps):\n"
+            + lines)
+
+
+# ------------------------------------------------------------------------------------------- 2. gap search
+
+def uncovered_aspects(aspects: list[dict], chunks: list[dict]) -> list[dict]:
+    """Parts whose keywords appear nowhere in the evidence (same keyword matcher as the eval's key points)."""
+    from ..eval.golden import covered, norm
+    text = norm(" ".join(c.get("text", "") for c in chunks))
+    return [a for a in aspects if not covered(a["keywords"], text)]
+
+
+def aspect_search(svc, aspects: list[dict], filters: dict | None, have: set[str], per_aspect: int = 3,
+                  max_total: int = 12) -> list[dict]:
+    """Best few new passages for each uncovered part: hybrid search + rerank on the part's own query."""
+    from ..retrieval import pipeline as rp  # the same search the pipeline runs (and the one tests replace)
+    if not aspects:
+        return []
+    added: list[dict] = []
+    queries = [a["query"] for a in aspects]
+    vecs = svc.embedder.embed(queries, kind="query")
+    for a, q, qvec in zip(aspects, queries, vecs, strict=True):
+        if len(added) >= max_total:
+            break
+        res = rp.hybrid_search(svc.db, q, qvec, dict(filters or {}), limit=30)
+        pool = [c for c in res["chunks"] if c["_id"] not in have]
+        if not pool:
+            continue
+        try:
+            scores = svc.reranker.score(q, [f"[{c.get('section_title') or c.get('section')}] {c['text']}" for c in pool])
+            for c, sc in zip(pool, scores, strict=True):
+                c["rerank_score"] = float(sc)
+            pool.sort(key=lambda c: -c["rerank_score"])
+        except Exception as exc:
+            log.warning("aspect rerank failed, using search order: %s", exc)
+        for c in pool[:per_aspect]:
+            if len(added) >= max_total:
+                break
+            c["aspect_search"] = a["id"]
+            have.add(c["_id"])
+            added.append(c)
+    rp._attach_article_meta(svc, added)
+    return added
+
+
+# ------------------------------------------------------------------------------------------ 3. citation check
+
+_CITE_GROUP = re.compile(r"\[(PMID:[^\]]+)\]")
+_ONE = re.compile(r"PMID:\s*([A-Za-z0-9]+)\s*(?:§\s*([^;\],]+))?")
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*])")  # a citation after the full stop stays with its sentence
+_N = re.compile(r"[^a-z0-9]+")
+
+VERIFY_SYSTEM = """You check citations in a biomedical answer. For each claim you get the passages it cites.
+Judge ONLY whether those passages support the claim as written:
+- yes: the passages state it (paraphrase, rounding and summarising are fine);
+- partial: the passages support the gist but the claim adds a detail, number, species, direction or strength that
+  they do not state;
+- no: the passages do not support it, contradict it, or are about something else.
+Do not use outside knowledge. A claim marked "(reported in review)" or "(cited from other work)" is supported when
+the passage reports that finding, even second-hand."""
+
+VERIFY_SCHEMA = {
+    "type": "object",
+    "properties": {"verdicts": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "support": {"type": "string", "enum": ["yes", "partial", "no"]},
+                       "reason": {"type": "string", "description": "a few words, for 'partial' and 'no'"}},
+        "required": ["id", "support"]}}},
+    "required": ["verdicts"],
+}
+
+
+def _n(s: str | None) -> str:
+    return _N.sub(" ", (s or "").lower()).strip()
+
+
+def _passages_for(cites: list[tuple[str, str]], by_pmid: dict[str, list[dict]], limit_chars: int = 2500) -> list[str]:
+    out = []
+    for pmid, sec in cites:
+        cands = by_pmid.get(pmid, [])
+        ns = _n(sec)
+        hits = [c for c in cands if not ns or ns == _n(c.get("section")) or ns == _n(c.get("section_title"))
+                or ns in _n(c.get("section_title")) or _n(c.get("section")) in ns] or cands
+        text = " … ".join(c.get("text", "") for c in hits[:4])
+        out.append(f"[PMID:{pmid} §{sec}] {text[:limit_chars]}")
+    return out
+
+
+def _cites_in(s: str) -> list[tuple[str, str]]:
+    out = []
+    for g in _CITE_GROUP.findall(s):
+        for part in re.split(r"\s*;\s*", g):
+            m = _ONE.search(part)
+            if m:
+                out.append((m.group(1), (m.group(2) or "").strip()))
+    return list(dict.fromkeys(out))
+
+
+def answer_claims(text: str) -> list[str]:
+    """Cited sentences of the answer, as they appear in the text (so they can be removed exactly)."""
+    claims = []
+    for line in text.splitlines():
+        body = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line.strip())  # list markers stay when a claim is removed
+        if not body or body.startswith("#") or "PMID:" not in body:
+            continue
+        for s in _SENT_SPLIT.split(body):
+            if "PMID:" in s and len(s.strip()) > 15:
+                claims.append(s.strip())
+    return claims
+
+
+def _remove_claims(text: str, bad: list[str]) -> str:
+    for s in bad:
+        text = text.replace(s, "", 1)
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped in ("-", "*", "•") or re.fullmatch(r"[-*•]\s*[.;,]?", stripped or "x"):
+            continue  # a bullet whose only sentence was removed
+        lines.append(re.sub(r"[ \t]{2,}", " ", line).rstrip())
+    out = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def verify_citations(llm, answer: str, summary: str, rows: list[dict], chunks: list[dict], facts: list[dict],
+                     batch: int = 12, workers: int = 4) -> tuple[str, str, list[dict], dict]:
+    """Check every cited claim against the passages it cites; remove the unsupported ones.
+    Returns (answer, summary, rows, report). report = {status, checked, supported, partial, removed,
+    removed_claims: [{claim, reason}], partial_claims: [...]}."""
+    from .answer import fact_pseudo_chunks
+    by_pmid: dict[str, list[dict]] = {}
+    for c in list(chunks):
+        by_pmid.setdefault(str(c["pmid"]), []).append(c)
+    for f in facts or []:  # a graph fact's own sentence is part of what it cites
+        for pc in fact_pseudo_chunks([f]):
+            pc["text"] = f"{f.get('source')} {f.get('rel')} {f.get('target')}. {f.get('evidence') or ''}"
+            by_pmid.setdefault(pc["pmid"], []).append(pc)
+
+    items: list[dict] = []  # {id, kind, claim, cites}
+    seen: dict[str, str] = {}
+    for kind, claims in (("answer", answer_claims(answer)), ("summary", answer_claims(summary)),
+                         ("row", [f"{r['finding']} {r['citation']}" for r in rows])):
+        for cl in claims:
+            cites = _cites_in(cl)
+            if not cites:
+                continue
+            sig = _n(_CITE_GROUP.sub("", cl)) + "|" + ";".join(f"{p}:{_n(s)}" for p, s in cites)
+            if sig in seen:
+                items.append({"id": seen[sig], "kind": kind, "claim": cl, "dup": True})
+                continue
+            iid = f"C{len(seen) + 1}"
+            seen[sig] = iid
+            items.append({"id": iid, "kind": kind, "claim": cl, "cites": cites})
+    report: dict[str, Any] = {"status": "ok", "checked": len(seen), "supported": 0, "partial": 0, "removed": 0,
+                              "removed_claims": [], "partial_claims": []}
+    if not seen:
+        return answer, summary, rows, report
+
+    unique = [it for it in items if not it.get("dup")]
+    batches = [unique[i:i + batch] for i in range(0, len(unique), batch)]
+
+    def run(b: list[dict]) -> list[dict]:
+        parts = []
+        for it in b:
+            claim = _CITE_GROUP.sub("", it["claim"]).strip()
+            parts.append(f"### {it['id']}\nCLAIM: {claim}\nCITED PASSAGES:\n" + "\n".join(_passages_for(it["cites"], by_pmid)))
+        out = llm.structured(VERIFY_SYSTEM, "\n\n".join(parts), tool_name="verify_claims", schema=VERIFY_SCHEMA,
+                             max_tokens=150 + 80 * len(b), model=getattr(llm, "extraction_model", None))
+        return (out or {}).get("verdicts") or []
+
+    verdicts: dict[str, dict] = {}
+    try:
+        with span("citation_check", claims=len(unique), batches=len(batches)), \
+                ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches))),
+                                   thread_name_prefix="verify") as ex:
+            futs = [ex.submit(contextvars.copy_context().run, run, b) for b in batches]
+            for f in futs:
+                for v in f.result():
+                    if isinstance(v, dict) and v.get("id"):
+                        verdicts[str(v["id"])] = v
+    except Exception as exc:
+        log.warning("citation check failed, answer kept unchecked: %s", exc)
+        report["status"] = "failed"
+        return answer, summary, rows, report
+
+    bad_ids = {i for i, v in verdicts.items() if v.get("support") == "no"}
+    for it in unique:
+        v = verdicts.get(it["id"])
+        if not v:
+            continue  # no verdict: keep the claim (fail open)
+        if v.get("support") == "yes":
+            report["supported"] += 1
+        elif v.get("support") == "partial":
+            report["partial"] += 1
+            report["partial_claims"].append({"claim": _CITE_GROUP.sub("", it["claim"]).strip()[:300],
+                                             "reason": str(v.get("reason") or "")[:200]})
+        else:
+            report["removed_claims"].append({"claim": _CITE_GROUP.sub("", it["claim"]).strip()[:300],
+                                             "reason": str(v.get("reason") or "")[:200]})
+    report["removed"] = len(report["removed_claims"])
+    if not bad_ids:
+        return answer, summary, rows, report
+    bad = {"answer": [], "summary": [], "row": []}
+    for it in items:
+        if it["id"] in bad_ids:
+            bad[it["kind"]].append(it["claim"])
+    bad_rows = set(bad["row"])
+    rows = [r for r in rows if f"{r['finding']} {r['citation']}" not in bad_rows]
+    return _remove_claims(answer, bad["answer"]), _remove_claims(summary, bad["summary"]), rows, report

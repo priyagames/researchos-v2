@@ -11,7 +11,7 @@ from collections import defaultdict
 GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
                ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
 
-PROMPT_VERSION = "5"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+PROMPT_VERSION = "6"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
 
 SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
 given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
@@ -34,8 +34,16 @@ Study types - all are direct evidence:
   findings. Report each one on its own terms. Never downgrade, summarise away or omit a study because it is in
   animals, in tissue or in cells, and never present such a study as mere background or context for a human finding.
 - Organise the answer under these headings, in this order, using only headings that have evidence: "Human",
-  "Animal", "Ex vivo", "In vitro", "Reviews and meta-analyses". Put each study under the heading matching the
-  material it was done in. An article that reports studies in several materials appears under each heading.
+  "Animal", "Ex vivo", "In vitro", "Reviews and meta-analyses", "Reported in reviews and other work". Put each
+  study the cited article performed itself under the heading matching the material it was done in. An article
+  that reports studies in several materials appears under each heading.
+- "Reviews and meta-analyses" holds the conclusions, syntheses and recommendations a review, guideline or
+  meta-analysis makes in its own right.
+- Findings the cited article only attributes to OTHER work (a review summarising earlier papers, an introduction or
+  discussion citing earlier studies) go under "Reported in reviews and other work", never under "Human", "Animal",
+  "Ex vivo" or "In vitro" - those headings are for studies the cited article performed. Start each such finding
+  with its material in brackets, e.g. "[Human] ...", "[Animal] ...", and give it the same detail as any other
+  finding.
 - Give the design, species or model, and sample size whenever the article states them, plus the direction and size
   of the effect.
 - Mark any finding the cited article attributes to OTHER work rather than performing itself. Write
@@ -66,6 +74,11 @@ Direct vs indirect evidence (evidence_table):
 Citations:
 - Cite every factual sentence with keys exactly as given in the evidence, e.g. [PMID:12345 §Results]. Never cite
   from memory.
+- Cite the passage that itself states the claim. Each sentence is checked against exactly the passages it cites,
+  and a sentence they do not support is removed, so never attach a citation to a sentence it does not back, and
+  keep numbers, species, models and effect directions exactly as the cited passage gives them.
+- Current status (latest guidelines, approvals, ongoing trials) can only be stated as of the cited article's date:
+  write "as of <year>, <source> recommended ..." and never present it as the current position.
 - If a source is marked ABSTRACT ONLY, write "(abstract only)" after its citation.
 - State where findings conflict (between studies or between models) and where evidence is insufficient.
 
@@ -82,6 +95,15 @@ TOOL_SCHEMA = {
                       "description": "Conflicting findings, each with its citations."},
         "insufficient_evidence": {"type": "boolean"},
         "gaps": {"type": "array", "items": {"type": "string"}, "description": "Parts of the question the evidence does not answer."},
+        "aspect_coverage": {
+            "type": "array",
+            "description": "Only when the prompt lists parts of the question: one entry per part.",
+            "items": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "The part's id, e.g. A1."},
+                "covered": {"type": "string", "enum": ["yes", "partial", "no"]},
+                "note": {"type": "string", "description": "For partial or no: what is missing, a few words."}},
+                "required": ["id", "covered"]},
+        },
         "evidence_table": {
             "type": "array",
             "description": "One row per finding reported in the answer.",
@@ -174,7 +196,7 @@ def build_context(chunks: list[dict], facts: list[dict]) -> str:
 
 
 def user_prompt(question: str, context: str, history: list[dict] | None = None,
-                standalone: str | None = None) -> str:
+                standalone: str | None = None, plan: str = "") -> str:
     """history: earlier turns of this conversation ({question, answer}); context for follow-ups, never evidence."""
     head = ""
     if history:
@@ -182,4 +204,4 @@ def user_prompt(question: str, context: str, history: list[dict] | None = None,
         head = ("Earlier in this conversation (context only: do not cite it and do not repeat it; use it to understand "
                 "what the new question refers to, and build on it without restating it):\n\n" + turns + "\n\n---\n\n")
     q = question if not standalone or standalone == question else f"{question}\n(Interpreted as: {standalone})"
-    return f"{head}Question: {q}\n\nEvidence:\n\n{context}\n\nWrite the answer now."
+    return f"{head}Question: {q}{plan}\n\nEvidence:\n\n{context}\n\nWrite the answer now."
