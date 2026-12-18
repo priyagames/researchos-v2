@@ -247,7 +247,7 @@ class Ingestor:
         q = {"pmid": pmid} if force else {"pmid": pmid, "$or": [{"embedding": None}, {"embed_model": {"$ne": emb.name}}]}
         todo = list(db[mongo.CHUNKS].find(q, {"text": 1, "section": 1, "section_title": 1}))
         title = (db[mongo.ARTICLES].find_one({"_id": pmid}, {"title": 1}) or {}).get("title") or pmid
-        bs = self.s.embed_batch_size * 4
+        bs = self.s.embed_batch_size  # one API call per batch, saved right away, so a failure loses little
         for i in range(0, len(todo), bs):
             batch = todo[i:i + bs]
             vecs = emb.embed([embed_header(title, c) + c["text"] for c in batch], kind="document")

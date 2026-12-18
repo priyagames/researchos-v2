@@ -105,6 +105,36 @@ def test_gemini_embedder_one_vector_per_text_and_task_prefixes():
     assert fake.calls[-1]["texts"] == ["task: question answering | query: question?"]
 
 
+def _quota_error(delay="7s"):
+    from google.genai import errors
+    details = [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}] if delay else []
+    return errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED",
+                                              "details": details}})
+
+
+def test_gemini_embedder_waits_out_rate_limits_then_gives_a_clear_error():
+    from app.models_ml.embedder import GeminiEmbedder
+    fake, slept = FakeGenai(768), []
+    real = fake.embed_content
+    fails = {"n": 2}
+
+    def flaky(model, contents, config):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise _quota_error("7s")
+        return real(model, contents, config)
+    fake.embed_content = flaky
+    e = GeminiEmbedder("", "gemini-embedding-2", 768, client=fake, sleep=slept.append)
+    assert len(e.embed(["a", "b"])) == 2 and slept == [7.0, 7.0]  # waited as Gemini asked, then succeeded
+
+    def always(model, contents, config):
+        raise _quota_error(None)
+    fake.embed_content = always
+    e = GeminiEmbedder("", "gemini-embedding-2", 768, client=fake, max_wait_s=30, sleep=lambda s: None)
+    with pytest.raises(RuntimeError, match="enable billing"):
+        e.embed(["a"])
+
+
 def test_gemini_embedder_checks_the_dimension():
     from app.models_ml.embedder import GeminiEmbedder
     e = GeminiEmbedder("", "gemini-embedding-2", 768, client=FakeGenai(3072))

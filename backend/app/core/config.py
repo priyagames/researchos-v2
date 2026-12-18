@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     embed_backend: str = "gemini"  # gemini | hash (tests only)
     embed_batch_size: int = 50
     embed_storage: str = "binary"  # binary (BSON float32 vector, ~3x smaller, for M0's 512 MB) | array
+    embed_max_wait_s: float = 300  # total time to wait out Gemini 429 rate limits per batch before failing
     embed_cache: bool = True  # reuse embeddings of identical text (keyed by model + dim + sha256)
     # Reranking: one LLM call per question scores the candidate pool
     rerank_model: str = ""  # defaults to the extraction model of the active provider

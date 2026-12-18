@@ -17,8 +17,10 @@ The dimension always comes from EMBED_DIM and is checked against what the API re
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -27,6 +29,8 @@ from typing import Protocol
 from ..core import pricing
 from ..core.config import Settings, get_settings
 from ..core.tracing import embedding
+
+log = logging.getLogger(__name__)
 
 
 class Embedder(Protocol):
@@ -54,7 +58,8 @@ class GeminiEmbedder:
     QUERY_FORMAT = "task: question answering | query: {}"
     DOC_FORMAT = "title: none | text: {}"
 
-    def __init__(self, api_key: str, model: str, dim: int, batch_size: int = 50, client=None):
+    def __init__(self, api_key: str, model: str, dim: int, batch_size: int = 50, client=None,
+                 max_wait_s: float = 300, sleep=time.sleep):
         from google.genai import types
         self._types = types
         if client is None:
@@ -65,6 +70,40 @@ class GeminiEmbedder:
                 retry_options=types.HttpRetryOptions(attempts=6)))
         self._c = client
         self.dim, self.name, self.batch_size = dim, model, max(1, min(batch_size, 100))
+        self.max_wait_s, self._sleep = max_wait_s, sleep
+
+    @staticmethod
+    def _retry_delay(exc) -> float | None:
+        """Seconds Gemini asks us to wait (RetryInfo.retryDelay, e.g. "23s"), if it says."""
+        try:
+            for d in (exc.details or {}).get("error", {}).get("details", []):
+                if "RetryInfo" in d.get("@type", "") and d.get("retryDelay"):
+                    return float(str(d["retryDelay"]).rstrip("s"))
+        except Exception:
+            pass
+        return None
+
+    def _call(self, contents, cfg):
+        """Rate limits (429 RESOURCE_EXHAUSTED, typical on the free tier) are waited out, as Gemini asks, for up
+        to max_wait_s in total; then the error is raised with a hint. Re-running the job is cheap: vectors that
+        were already made are cached."""
+        waited, attempt = 0.0, 0
+        while True:
+            try:
+                return self._c.models.embed_content(model=self.name, contents=contents, config=cfg)
+            except Exception as exc:
+                if getattr(exc, "code", None) != 429:
+                    raise
+                delay = self._retry_delay(exc) or min(60.0, 5.0 * 2 ** attempt)
+                if waited + delay > self.max_wait_s:
+                    raise RuntimeError(
+                        f"Gemini rate limit/quota still exceeded after waiting {int(waited)}s (429 RESOURCE_EXHAUSTED). "
+                        "On the free tier, enable billing for this API key in AI Studio, or wait and re-run the job: "
+                        "chunks already embedded are cached and not paid for again.") from exc
+                log.warning("Gemini 429 rate limit: waiting %.0fs before retrying (%d texts)", delay, len(contents))
+                self._sleep(delay)
+                waited += delay
+                attempt += 1
 
     def format(self, text: str, kind: str) -> str:
         if kind == "query":
@@ -80,7 +119,7 @@ class GeminiEmbedder:
             batch = texts[i:i + self.batch_size]
             # one Content per text -> one embedding per text (a plain list would be merged into one embedding)
             contents = [types.Content(parts=[types.Part.from_text(text=self.format(t, kind))]) for t in batch]
-            resp = self._c.models.embed_content(model=self.name, contents=contents, config=cfg)
+            resp = self._call(contents, cfg)
             vecs = [list(e.values) for e in resp.embeddings]
             if len(vecs) != len(batch):
                 raise RuntimeError(f"{self.name} returned {len(vecs)} vectors for {len(batch)} texts")
@@ -157,7 +196,8 @@ def build_embedder(s: Settings) -> Embedder:
     if b == "hash":
         inner: Embedder = HashEmbedder(s.embed_dim)
     elif b == "gemini":
-        inner = GeminiEmbedder(s.gemini_api_key.get_secret_value(), s.embed_model, s.embed_dim, s.embed_batch_size)
+        inner = GeminiEmbedder(s.gemini_api_key.get_secret_value(), s.embed_model, s.embed_dim, s.embed_batch_size,
+                               max_wait_s=s.embed_max_wait_s)
     else:
         raise ValueError(f"unknown EMBED_BACKEND={b!r} (gemini | hash)")
     return TracedEmbedder(inner)
