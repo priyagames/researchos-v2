@@ -180,14 +180,19 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
     return rows
 
 
+def _all_keys(rows: list[dict]) -> list[str]:
+    return list(dict.fromkeys(k for r in rows for k in r))
+
+
 def _mean(vals) -> float | None:
     v = [x for x in vals if isinstance(x, (int, float))]
     return round(statistics.mean(v), 3) if v else None
 
 
 def aggregate(rows: list[dict]) -> dict:
-    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_", "rubric_")) or k in
-            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd")] if rows else []
+    keys = [k for k in _all_keys(rows) if (k.startswith(("recall@", "golden_coverage", "t_", "rubric_"))
+                                           and not k.endswith(("_reason", "_rationale"))) or k in
+            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "groundedness", "answer_relevance")]
     agg = {k: _mean(r.get(k) for r in rows) for k in keys}
     agg["questions"] = len(rows)
     agg["errors"] = sum(1 for r in rows if r.get("error"))
@@ -209,7 +214,7 @@ def write_report(rows: list[dict], agg: dict, out_dir: Path, has_ground_truth: b
     wb = Workbook()
     ws = wb.active
     ws.title = "Review"
-    cols = list(rows[0].keys()) if rows else []
+    cols = _all_keys(rows)  # every row's keys: a judge that failed on the first question must not hide the column
     front = ["q_id", "category", "question", "scientist_verdict", "scientist_comments", "answer"]
     cols = front + [c for c in cols if c not in front]
     ws.append(cols)

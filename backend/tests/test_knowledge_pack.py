@@ -107,13 +107,29 @@ def test_langsmith_experiment_adds_rubric_scores_for_pack_questions(monkeypatch,
                 seen_prompts.append(user)
                 assert set(schema["properties"]["scores"]["required"]) == set(kp.DEFAULT_DIMENSIONS)
                 return {"scores": {d: 2 for d in kp.DEFAULT_DIMENSIONS}, "hard_fail": False,
-                        "key_points": {"RQ-01-K1": "yes", "RQ-01-K2": "yes", "RQ-01-K3": "no"}}
+                        "key_points": {"RQ-01-K1": "yes", "RQ-01-K2": "yes", "RQ-01-K3": "no"},
+                        "unsupported_claims": ["a", "b", "c"]}
             return {"score": 0.9}
 
     rows, _ = le.run_experiment(qs, ask, svc.settings, llm=Judge(), prefix="t", variants=False)
     assert rows[0]["rubric_pass"] == 1.0 and rows[0]["rubric_required_key_points"] == 1.0
     assert rows[0]["recall@5_post_rerank"] == 1.0
+    assert rows[0]["rubric_unsupported_claims"] == 2 and rows[0]["rubric_unsupported_claim_count"] == 3.0
     assert "NOT a source" in seen_prompts[0] and "900002" in seen_prompts[0]
     ex = fake.examples[0]
     assert ex.outputs["reference_answer"].startswith("Empagliflozin") and len(ex.outputs["key_points"]) == 3
     assert ex.metadata["pack"] == "test-pack"
+
+
+def test_report_keeps_columns_missing_from_the_first_row(tmp_path):
+    from app.eval import run_eval as ev
+    rows = [{"q_id": "RQ-01", "category": "", "question": "q", "answer": "a", "scientist_verdict": "",
+             "scientist_comments": "", "latency_s": 1.0},
+            {"q_id": "RQ-02", "category": "", "question": "q", "answer": "a", "scientist_verdict": "",
+             "scientist_comments": "", "latency_s": 2.0, "groundedness": 0.5, "rubric_hard_fail_reason": "x"}]
+    agg = ev.aggregate(rows)
+    assert agg["groundedness"] == 0.5 and "rubric_hard_fail_reason" not in agg
+    xlsx, _ = ev.write_report(rows, agg, tmp_path, False, {})
+    import openpyxl
+    header = [c.value for c in openpyxl.load_workbook(xlsx)["Review"][1]]
+    assert "groundedness" in header and "rubric_hard_fail_reason" in header

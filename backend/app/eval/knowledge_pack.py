@@ -138,7 +138,7 @@ def score_rubric(q: dict, judged: dict) -> list[dict[str, Any]]:
         res.append({"key": "rubric_required_key_points", "score": round(req_cov, 3),
                     "comment": ", ".join(f"{i}:{kp.get(i, 'no')}" for i in req)})
     if judged.get("unsupported_claims"):
-        res.append({"key": "rubric_unsupported_claims", "score": float(len(judged["unsupported_claims"])),
+        res.append({"key": "rubric_unsupported_claim_count", "score": float(len(judged["unsupported_claims"])),
                     "comment": "; ".join(judged["unsupported_claims"])[:1000]})
     return res
 

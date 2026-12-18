@@ -85,7 +85,7 @@ def _judge(llm, model: str | None, kind: str, question: str, answer: str, eviden
         user = f"Question:\n{question}\n\nAnswer:\n{answer[:20000]}\n\nScore how directly and completely it answers."
         schema = RELEVANCE_SCHEMA
     try:
-        out = llm.structured(JUDGE_SYSTEM, user, tool_name=f"judge_{kind}", schema=schema, max_tokens=800, model=model)
+        out = llm.structured(JUDGE_SYSTEM, user, tool_name=f"judge_{kind}", schema=schema, max_tokens=2000, model=model)
         score = max(0.0, min(1.0, float(out.get("score", 0))))
         comment = "; ".join(out.get("unsupported") or []) or out.get("reason") or ""
         return {"key": kind, "score": score, "comment": comment[:1000]}
@@ -154,6 +154,10 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
         for er in (r.get("evaluation_results") or {}).get("results", []):
             if (er.key in ("groundedness", "answer_relevance") or er.key.startswith("rubric_")) and er.score is not None:
                 row[er.key] = er.score
+            if er.key == "rubric_hard_fail" and er.score:  # why it failed, for the review workbook
+                row["rubric_hard_fail_reason"] = getattr(er, "comment", "") or ""
+            elif er.key == "rubric_pass":
+                row["rubric_rationale"] = getattr(er, "comment", "") or ""
         rows.append(row)
     rows.sort(key=lambda x: order.get(x.get("q_id"), 1e9))
     url = None
