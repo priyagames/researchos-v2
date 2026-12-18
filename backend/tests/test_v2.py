@@ -426,3 +426,27 @@ def test_langsmith_experiment_syncs_dataset_scores_and_returns_rows(monkeypatch,
     # re-pushing an unchanged question creates no duplicate example
     le.push_dataset(qs, svc.settings, fake)
     assert len(fake.examples) == 1
+
+
+def test_reset_clears_data_but_keeps_collections(svc):
+    from app.db import reset
+    svc.db["articles"].insert_many([{"_id": "1"}, {"_id": "2"}])
+    svc.db["chunks"].insert_one({"_id": "1:a"})
+    assert reset.mongo_counts(svc.db)["articles"] == 2
+    assert reset.clear_mongo(svc.db) == {"articles": 2, "chunks": 1}
+    assert svc.db["articles"].count_documents({}) == 0  # delete_many keeps the collection (and indexes) on Atlas
+    left = {"n": 7000}
+
+    def fake_read(cypher, **p):
+        n = min(left["n"], p["batch"])
+        left["n"] -= n
+        return [{"deleted": n}]
+    assert reset.clear_neo4j(fake_read, batch=5000) == 7000
+
+
+def test_reset_refuses_the_old_instances(monkeypatch):
+    from app.core import config
+    from app.db import reset
+    monkeypatch.setattr(reset, "get_settings", lambda: config.Settings(_env_file=None, mongodb_db="researchoscv"))
+    with pytest.raises(RuntimeError, match="researchoscv"):
+        reset.main(["--dry-run"])
