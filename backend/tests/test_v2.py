@@ -646,3 +646,16 @@ def test_judges_get_labelled_evidence_with_cited_passages_first():
     assert ev.startswith("[PMID:P59 §Results] (cited)\npassage 59")  # cited first, labelled
     assert "[PMID:P0 §Results]\npassage 0" in ev and "passage 30" not in ev  # then the rest, up to the limit
     assert "[graph fact PMID:P1] BMPR2 AFFECTS PAH" in ev
+
+
+def test_judge_evidence_loads_cited_passages_missing_from_retrieval(svc):
+    """A cached answer may cite passages today's retrieval does not return: they come from MongoDB by chunk_id."""
+    from types import SimpleNamespace as NS
+
+    from app.db import mongo
+    from app.eval.run_eval import judge_evidence
+    svc.db[mongo.CHUNKS].insert_one({"_id": "36017548:results:2", "chunk_id": "36017548:results:2", "pmid": "36017548",
+                                     "section": "results", "section_title": "Results", "text": "guideline passage"})
+    r = NS(chunks=[{"chunk_id": "X:results:0", "pmid": "X", "section": "results", "text": "other"}], graph={})
+    ev = judge_evidence(r, [{"pmid": "36017548", "chunk_ids": ["36017548:results:2"]}], db=svc.db)
+    assert ev.startswith("[PMID:36017548 §Results] (cited)\nguideline passage")

@@ -63,16 +63,19 @@ def evidence_text(r) -> str:
 JUDGE_EVIDENCE_CHARS = 160_000  # ~40K tokens: the cited passages always fit; ~$0.004 per judge call with Haiku 5.5
 
 
-def judge_evidence(r, citations: list[dict], limit: int = JUDGE_EVIDENCE_CHARS) -> str:
+def judge_evidence(r, citations: list[dict], limit: int = JUDGE_EVIDENCE_CHARS, db=None) -> str:
     """Evidence for the LLM judges, labelled exactly like the answer's citations ("[PMID:x §Section]"), with the
     passages the answer CITED first, then the rest of what it was given, until `limit`. Without labels a judge
     cannot check citation correctness, and a plain prefix of the evidence hides most of what the answer used."""
     by_id = {c["chunk_id"]: c for c in r.chunks}
-    cited: list[str] = []
-    for cit in citations or []:
-        for cid in cit.get("chunk_ids") or []:
-            if cid in by_id and cid not in cited:
-                cited.append(cid)
+    wanted = list(dict.fromkeys(cid for cit in citations or [] for cid in (cit.get("chunk_ids") or [])))
+    missing = [cid for cid in wanted if cid not in by_id]
+    if missing and db is not None:  # e.g. a cached answer whose retrieval today returns other passages
+        from ..db import mongo
+        for c in db[mongo.CHUNKS].find({"chunk_id": {"$in": missing}},
+                                       {"chunk_id": 1, "pmid": 1, "section": 1, "section_title": 1, "text": 1}):
+            by_id[c["chunk_id"]] = c
+    cited = [cid for cid in wanted if cid in by_id]
     order = cited + [cid for cid in by_id if cid not in set(cited)]
     parts, used = [], 0
     for cid in order:
@@ -120,12 +123,12 @@ def in_process_ask(use_cache: bool = True, svc=None) -> Callable[..., dict]:
                 if not res.get("_judge_evidence"):  # cached before labelled judge evidence existed: rebuild it
                     # (retrieval reuses the saved entity/rerank decisions, so this is nearly free)
                     res["_judge_evidence"] = judge_evidence(retrieve(svc, question, use_graph=use_graph),
-                                                            res.get("citations") or [])
+                                                            res.get("citations") or [], db=svc.db)
                 return res
         r = retrieve(svc, question, use_graph=use_graph)
         out = asdict(answer_question(svc, question, use_graph=use_graph, retrieval=r))
         out["_evidence_text"] = evidence_text(r)
-        out["_judge_evidence"] = judge_evidence(r, out.get("citations") or [])
+        out["_judge_evidence"] = judge_evidence(r, out.get("citations") or [], db=svc.db)
         if key:
             from datetime import datetime
             cache.replace_one({"_id": key}, {"_id": key, "result": out, "created_at": datetime.now(UTC)}, upsert=True)
