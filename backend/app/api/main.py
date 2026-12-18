@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ..core import pricing
 from ..db import mongo
 from ..services import Services, get_services
 from .jobs import JobRunner
@@ -211,16 +212,24 @@ def create_app(svc: Services | None = None, password: str | None = None, require
         history = conv.history_for_prompt(svc.db, thread)
         out, cached = None, False
         key = None if history else conv.answer_cache_key(svc, req.question, filters, req.use_graph, req.rerank)
-        if key and not req.regenerate:
-            out = conv.cached_answer(svc, key)
-            cached = out is not None
-        if out is None:
-            standalone = conv.rewrite_followup(svc.llm, history, req.question)
-            res = answer_question(svc, req.question, filters, use_graph=req.use_graph, rerank=req.rerank,
-                                  history=history, standalone=standalone)
-            out = asdict(res)
-            if key and res.answer_id and not res.insufficient_evidence and res.answer.strip():
-                conv.remember_answer(svc, key, res.answer_id)
+        with pricing.track() as spend:  # every model call made for THIS question: tokens and cost per step
+            if key and not req.regenerate:
+                out = conv.cached_answer(svc, key)
+                cached = out is not None
+            if out is None:
+                standalone = conv.rewrite_followup(svc.llm, history, req.question)
+                res = answer_question(svc, req.question, filters, use_graph=req.use_graph, rerank=req.rerank,
+                                      history=history, standalone=standalone)
+                out = asdict(res)
+                if key and res.answer_id and not res.insufficient_evidence and res.answer.strip():
+                    conv.remember_answer(svc, key, res.answer_id)
+        usage = spend.summary()
+        if cached:  # served from history: nothing was spent now; show what the original answer cost
+            out["original_usage"] = out.pop("usage", None)
+        elif out.get("answer_id"):
+            from bson import ObjectId
+            svc.db[mongo.ANSWERS].update_one({"_id": ObjectId(out["answer_id"])}, {"$set": {"usage": usage}})
+        out["usage"] = usage
         out["question"] = req.question
         if out.get("answer_id"):
             out.update(conv.add_turn(svc.db, thread["_id"] if thread else None, req.question,
@@ -251,13 +260,15 @@ def create_app(svc: Services | None = None, password: str | None = None, require
     @app.post("/api/search")
     def search(req: SearchRequest):
         from ..retrieval.pipeline import retrieve
-        r = retrieve(svc, req.query, _filters(req.filters), use_graph=req.use_graph, rerank=req.rerank, top_k=req.top_k)
+        with pricing.track() as spend:
+            r = retrieve(svc, req.query, _filters(req.filters), use_graph=req.use_graph, rerank=req.rerank,
+                         top_k=req.top_k)
         keep = ("chunk_id", "pmid", "section", "section_title", "study_type", "year", "text", "rerank_score", "score",
                 "article_title", "article_full_text", "full_article")
         return {"chunks": [{k: c.get(k) for k in keep} for c in r.chunks], "mode": r.mode,
                 "full_article_pmids": r.full_article_pmids, "context_tokens": r.context_tokens,
                 "off_topic": r.off_topic,
-                "graph_facts": r.graph.get("facts", [])[:25],
+                "graph_facts": r.graph.get("facts", [])[:25], "usage": spend.summary(),
                 "retrieval_debug": {"timings": r.timings, "full_article_pmids": r.full_article_pmids,
                                     "context_tokens": r.context_tokens, "context_chunks": len(r.chunks),
                                     "pmids_pre_rerank": r.pmids_pre_rerank,

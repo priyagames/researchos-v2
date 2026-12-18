@@ -159,7 +159,7 @@ class TracedEmbedder:
             vecs = self.inner.embed(texts, kind=kind)
             tokens = sum(approx_tokens(t) for t in texts)
             if self.name != "hash":
-                pricing.record(self.name, tokens)
+                pricing.record(self.name, tokens, step="embed_" + kind)
             run.update(usage_details={"input": tokens, "output": 0})
             return vecs
 

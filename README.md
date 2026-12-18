@@ -47,10 +47,15 @@ python -m app.db.bootstrap --all --wait
 uvicorn app.api.main:app --reload            # open http://localhost:8000/ingest
 ```
 
-On **/ingest → Your own PDFs**, choose files and press **Upload and ingest**. Each PDF becomes a document
+On **/ingest → Your own PDFs**, choose files and press **Upload and ingest**. A PDF whose PMID can be found (file
+name, PMID printed in it, or its DOI) is filed and cited by PMID with PubMed's metadata; its text still comes from your
+PDF. PDFs are stored in GridFS, so files up to the 40 MB upload limit fit (a MongoDB document alone is capped at 16 MB). Each PDF becomes a document
 `doc_<sha256[:12]>` (the same file uploaded again updates the same document), with an estimated cost shown before the
 job runs. One job parses, chunks, embeds and graphs them; the list shows each document's status and a × to delete it
-everywhere (MongoDB, embedding cache, Neo4j). Then ask questions on **/search**.
+everywhere (MongoDB, embedding cache, Neo4j). Then ask questions on **/search**: under every answer, "N in / M out tokens · K calls · $cost" opens a per-step
+breakdown (off-topic check, graph lookup, question embedding, rerank, answer). `/api/ask` and `/api/search` return the
+same numbers as `usage`; a repeat answered from history shows $0 plus what the original cost.
+To start over, `python3 -m app.db.reset` deletes all data (keeps indexes; asks you to type the database name).
 `GET /api/health` reports MongoDB, Neo4j, embedder, LLM status and the active models.
 
 ## 1. Provision

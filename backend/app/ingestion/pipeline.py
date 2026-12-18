@@ -276,9 +276,9 @@ class Ingestor:
             raise LookupError(f"{pmid} is not in the corpus: run the parse stage before the graph stage")
         chunks = list(db[mongo.CHUNKS].find({"pmid": pmid}, {"embedding": 0}).sort("order", 1))
         g = extract_article(self.svc.llm, pmid, article.get("title", ""), chunks, article.get("study_types", []),
-                            max_windows=self.s.extract_max_windows)
+                            max_windows=self.s.extract_max_windows, parallel=self.s.extract_parallel)
         self.svc.normalizer.normalize_all(g.entities)
-        out = write_article(self.svc.graph_write, g, article, chunks, extracted_by=f"claude:{self.svc.llm.extraction_model}",
+        out = write_article(self.svc.graph_write, g, article, chunks, extracted_by=f"{'gemini' if self.s.llm_provider == 'gemini' else 'claude'}:{self.svc.llm.extraction_model}",
                             write_many=self.svc.graph_write_many)
         out["relabelled_chunks"] = self.apply_study_types(pmid, g, article)
         out["dropped"] = g.dropped

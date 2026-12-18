@@ -12,6 +12,9 @@ from pathlib import Path
 
 import mongomock
 import pytest
+from mongomock.gridfs import enable_gridfs_integration
+
+enable_gridfs_integration()  # uploaded PDFs live in GridFS
 
 os.environ.setdefault("NORMALIZE_ONLINE", "0")
 os.environ.setdefault("ROS_WEB_AUTOCREATE", "0")

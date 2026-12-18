@@ -61,7 +61,9 @@ class Settings(BaseSettings):
     context_token_budget: int = 45000  # hard ceiling on the evidence sent to Claude, so a long article cannot run away
     answer_max_tokens: int = 16000  # whole articles over a large corpus produce long answers; see OutputTruncated
     force_tool_choice: bool = True  # 0 skips the forced-tool attempt models like Sonnet 5.5 reject (saves one 400)
+    scope_check_first: bool = False  # True: off-topic check alone first (cheapest for off-topic questions, slower)
     scope_check: bool = True  # one cheap call per question: answer off-topic questions without spending a full answer
+    extract_parallel: int = 4  # graph-extraction calls per article at once (results merged in order: same graph)
     extract_max_windows: int = 16  # graph extraction: windows of an article sent to the LLM (covers a whole article)
     max_job_cost_usd: float = 5.0  # an ingestion job stops once its estimated spend passes this (0 = no cap)
 

@@ -450,3 +450,51 @@ def test_reset_refuses_the_old_instances(monkeypatch):
     monkeypatch.setattr(reset, "get_settings", lambda: config.Settings(_env_file=None, mongodb_db="researchoscv"))
     with pytest.raises(RuntimeError, match="researchoscv"):
         reset.main(["--dry-run"])
+
+
+def test_parallel_extraction_gives_the_same_graph_as_sequential():
+    """Windows are sent concurrently but merged in order: identical studies, entities, relations, numbering."""
+    import random
+    import time as _t
+
+    from app.graph.extractor import extract_article
+    chunks = [{"chunk_id": f"P1:results:{i}", "section": "results", "section_title": "Results", "order": i,
+               "text": f"Drug{i % 3} reduced fibrosis in mice by {i} percent in experiment {i}. " * 40}
+              for i in range(12)]
+
+    class SlowLLM:
+        def structured(self, system, user, *, tool_name, schema, max_tokens=4000, model=None):
+            _t.sleep(random.random() / 50)  # finish out of order
+            ids = [line.split('"')[1] for line in user.splitlines() if line.startswith("<chunk id=")]
+            studies, ents, rels = [], [], []
+            for n, cid in enumerate(ids):
+                i = int(cid.rsplit(":", 1)[1])
+                ev = f"Drug{i % 3} reduced fibrosis in mice by {i} percent"
+                studies.append({"ref": f"s{n}", "type": "animal", "chunk_id": cid, "evidence": ev})
+                ents.append({"name": f"Drug{i % 3}", "label": "Drug", "synonyms": []})
+                ents.append({"name": "fibrosis", "label": "Condition", "synonyms": []})
+                rels.append({"type": "TESTS", "source": f"s{n}", "target": f"Drug{i % 3}", "chunk_id": cid, "evidence": ev})
+            return {"studies": studies, "entities": ents, "relations": rels}
+
+    seq = extract_article(SlowLLM(), "P1", "T", chunks, ["animal"], max_windows=16, parallel=1)
+    par = extract_article(SlowLLM(), "P1", "T", chunks, ["animal"], max_windows=16, parallel=4)
+    as_t = lambda g: ([(s.study_id, s.chunk_ids, s.evidence) for s in g.studies],  # noqa: E731
+                      [(e.name, e.label) for e in g.entities], [(r.type, r.source, r.target, r.chunk_id) for r in g.relations])
+    assert len(seq.studies) == 12 and as_t(seq) == as_t(par)
+
+
+def test_pdfs_live_in_gridfs_so_large_files_fit(svc, tmp_path):
+    """A MongoDB document is capped at 16 MB; the upload limit is 40 MB, so PDF bytes go to GridFS."""
+    from app.ingestion import pdf_store
+    big = b"%PDF-1.4\n" + b"0" * (20 * 1024 * 1024)
+    doc_id, _ = pdf_store.save_document(svc.db, big, "big.pdf")
+    rec = svc.db[pdf_store.UPLOADS].find_one({"pmid": doc_id})
+    assert "data" not in rec and rec["file_id"] is not None and rec["bytes"] == len(big)
+    assert pdf_store.path_for(svc.db, tmp_path, doc_id).read_bytes() == big
+    pdf_store.save_document(svc.db, big, "big.pdf")  # re-upload replaces the stored file, no orphan
+    assert svc.db[f"{pdf_store.PDF_BUCKET}.files"].count_documents({}) == 1
+    assert pdf_store.remove_document(svc.db, doc_id)
+    assert svc.db[f"{pdf_store.PDF_BUCKET}.files"].count_documents({}) == 0
+    # records written before GridFS (bytes inline) still read
+    svc.db[pdf_store.UPLOADS].insert_one({"kind": pdf_store.KIND, "pmid": "123", "data": b"%PDF-old"})
+    assert pdf_store.path_for(svc.db, tmp_path, "123").read_bytes() == b"%PDF-old"

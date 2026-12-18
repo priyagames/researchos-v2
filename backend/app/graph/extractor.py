@@ -186,20 +186,32 @@ def windows(chunks: list[dict], max_tokens: int = 3500, article_types: list[str]
 
 
 def extract_article(llm: LLM, pmid: str, title: str, chunks: list[dict], article_types: list[str],
-                    max_windows: int = 8) -> ArticleGraph:
+                    max_windows: int = 8, parallel: int = 4) -> ArticleGraph:
+    """The model calls for the windows run `parallel` at a time; their results are merged strictly in window
+    order, so the graph (entity merging, study numbering, dropped items) is the same as calling them one by one."""
     g = ArticleGraph(pmid=pmid)
     entities: dict[str, EntityX] = {}  # norm name/synonym -> entity
     wins = windows(chunks, article_types=article_types)
     if len(wins) > max_windows:  # windows are in SECTION_PRIORITY order, so the least useful sections are dropped
         log.info("%s: %d extraction windows, capped at %d (dropped: lowest-priority sections)", pmid, len(wins), max_windows)
         wins = wins[:max_windows]
-    study_n = 0
-    for wi, win in enumerate(wins):
-        by_id = {c["chunk_id"]: c for c in win}
+    def call(wi: int, win: list[dict]) -> dict:
         body = "\n\n".join(f'<chunk id="{c["chunk_id"]}" section="{c["section_title"]}">\n{c["text"]}\n</chunk>' for c in win)
         with span("extract", pmid=pmid, window=wi, chunks=len(win)):
-            raw = llm.structured(SYSTEM, f"Article PMID {pmid}: {title}\n\n{body}", tool_name="record_graph",
-                                 schema=SCHEMA, max_tokens=6000)
+            return llm.structured(SYSTEM, f"Article PMID {pmid}: {title}\n\n{body}", tool_name="record_graph",
+                                  schema=SCHEMA, max_tokens=6000)
+
+    if parallel > 1 and len(wins) > 1:
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(parallel, len(wins)), thread_name_prefix="extract") as ex:
+            futs = [ex.submit(contextvars.copy_context().run, call, wi, win) for wi, win in enumerate(wins)]
+            raws = [f.result() for f in futs]  # in window order; the first failure is raised, as before
+    else:
+        raws = [call(wi, win) for wi, win in enumerate(wins)]
+    study_n = 0
+    for win, raw in zip(wins, raws, strict=True):
+        by_id = {c["chunk_id"]: c for c in win}
         local_entities: dict[str, EntityX] = {}
         for e in raw.get("entities", []):
             name = (e.get("name") or "").strip()

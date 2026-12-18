@@ -13,7 +13,9 @@ further articles are kept after them.
 """
 from __future__ import annotations
 
+import contextvars
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -133,20 +135,39 @@ def retrieve(svc: Services, question: str, filters: dict | None = None, use_grap
     empty_graph: dict[str, Any] = {"pmids": [], "chunk_ids": [], "facts": [], "studies": [], "entities": []}
 
     with span("retrieve", use_graph=use_graph, rerank=rerank):
-        # First, and on its own: an off-topic question then costs this one small call and nothing else.
-        if s.scope_check:
-            t = time.time()
-            in_scope, subject = scope.check(svc.llm, question, svc.db)
-            lap("scope", t)
+        # The scope check, the graph lookup and the query embedding are independent, so they run at the same time
+        # (each result is identical to running them one after another). An off-topic question still gets no
+        # search and no answer; it only pays for the small graph-entity call that ran alongside the check.
+        def timed(name, fn):
+            def run():
+                t0 = time.time()
+                try:
+                    return fn()
+                finally:
+                    lap(name, t0)
+            return run
+
+        jobs = {"embed_query": timed("embed_query", lambda: svc.embedder.embed([question], kind="query")[0])}
+        if s.scope_check and s.scope_check_first:  # SCOPE_CHECK_FIRST=1: an off-topic question costs one call only
+            in_scope, subject = timed("scope", lambda: scope.check(svc.llm, question, svc.db))()
             if not in_scope:
                 return Retrieval(question=question, chunks=[], candidates=[], graph=dict(empty_graph),
                                  mode="off_topic", timings=timings, off_topic=True, off_topic_subject=subject)
-        t = time.time()
-        g = graph_retrieve(question, svc.graph_read, svc.llm) if use_graph else dict(empty_graph)
-        lap("graph", t)
-        t = time.time()
-        qvec = svc.embedder.embed([question], kind="query")[0]
-        lap("embed_query", t)
+        elif s.scope_check:
+            jobs["scope"] = timed("scope", lambda: scope.check(svc.llm, question, svc.db))
+        if use_graph:
+            jobs["graph"] = timed("graph", lambda: graph_retrieve(question, svc.graph_read, svc.llm))
+        # each task gets its own copy of the context: LangSmith nesting and the per-question cost tracker follow it
+        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="retrieve") as ex:
+            futs = {k: ex.submit(contextvars.copy_context().run, fn) for k, fn in jobs.items()}
+            res = {k: f.result() for k, f in futs.items()}
+        if "scope" in res:
+            in_scope, subject = res["scope"]
+            if not in_scope:
+                return Retrieval(question=question, chunks=[], candidates=[], graph=dict(empty_graph),
+                                 mode="off_topic", timings=timings, off_topic=True, off_topic_subject=subject)
+        g = res.get("graph") or dict(empty_graph)
+        qvec = res["embed_query"]
         t = time.time()
         open_res = hybrid_search(svc.db, question, qvec, filters, limit=candidates)
         rankings = [[c["_id"] for c in open_res["chunks"]]]

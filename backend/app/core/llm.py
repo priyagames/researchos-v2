@@ -66,10 +66,11 @@ class ClaudeLLM:
             resp = self._c.messages.create(**kw)
             try:
                 u = resp.usage
+                cw, cr = (getattr(u, "cache_creation_input_tokens", 0) or 0), (getattr(u, "cache_read_input_tokens", 0) or 0)
                 # cache writes bill at 1.25x and cache reads at 0.1x of the input price
-                billed_in = round(u.input_tokens + 1.25 * (getattr(u, "cache_creation_input_tokens", 0) or 0)
-                                  + 0.1 * (getattr(u, "cache_read_input_tokens", 0) or 0))
-                pricing.record(kw["model"], billed_in, u.output_tokens)
+                billed_in = round(u.input_tokens + 1.25 * cw + 0.1 * cr)
+                pricing.record(kw["model"], u.input_tokens + cw + cr, u.output_tokens, step=name,
+                               billed_input_tokens=billed_in)
                 gen.update(usage_details={"input": billed_in, "output": u.output_tokens},
                            output={"stop_reason": resp.stop_reason})
             except Exception:
@@ -145,7 +146,7 @@ class GeminiLLM:
                 u = resp.usage_metadata
                 tin = u.prompt_token_count or 0
                 tout = (u.candidates_token_count or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
-                pricing.record(model, tin, tout)
+                pricing.record(model, tin, tout, step=name)
                 gen.update(usage_details={"input": tin, "output": tout}, output={"finish_reason": _finish(resp)})
             except Exception:
                 pass

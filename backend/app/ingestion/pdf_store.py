@@ -24,6 +24,7 @@ from .id_resolver import IdResolver, clean_doi, clean_pmcid, clean_pmid
 log = logging.getLogger(__name__)
 
 UPLOADS = "uploads"
+PDF_BUCKET = "pdf_files"  # GridFS bucket: the PDF bytes (a MongoDB document cannot exceed 16 MB; GridFS can)
 KIND = "article_pdf"          # a PDF attached to a PubMed article (PMID / PMCID)
 DOC_KIND = "document_pdf"     # your own PDF ("Your own PDFs"): keyed by its PMID when one is found, else doc_<sha256[:12]>
 DOC_PREFIX = "doc_"
@@ -76,12 +77,38 @@ def identify(filename: str, data: bytes, resolver: IdResolver | None = None) -> 
     return None, "no PMID or DOI found: rename the file to <PMID>.pdf"
 
 
+def _fs(db):
+    import gridfs
+    return gridfs.GridFS(db, collection=PDF_BUCKET)
+
+
+def _put(db, data: bytes, filename: str):
+    return _fs(db).put(data, filename=Path(filename).name[:120], content_type="application/pdf")
+
+
+def _drop_file(db, doc: dict | None) -> None:
+    if doc and doc.get("file_id") is not None:
+        try:
+            _fs(db).delete(doc["file_id"])
+        except Exception as exc:
+            log.warning("could not delete stored PDF %s: %s", doc.get("file_id"), exc)
+
+
+def read_bytes(db, doc: dict) -> bytes:
+    """PDF bytes of an upload record: from GridFS, or inline for records written before GridFS was used."""
+    if doc.get("data") is not None:
+        return doc["data"]
+    return _fs(db).get(doc["file_id"]).read()
+
+
 def save(db, pmid: str, filename: str, data: bytes) -> None:
     """One PDF per article: uploading again replaces it rather than leaving two bodies for one paper."""
     from datetime import UTC, datetime
+    _drop_file(db, db[UPLOADS].find_one({"kind": KIND, "pmid": pmid}, {"file_id": 1}))
     db[UPLOADS].replace_one({"kind": KIND, "pmid": pmid},
                             {"kind": KIND, "pmid": pmid, "name": Path(filename).name[:120],
-                             "bytes": len(data), "data": data, "created_at": datetime.now(UTC)}, upsert=True)
+                             "bytes": len(data), "file_id": _put(db, data, filename), "created_at": datetime.now(UTC)},
+                            upsert=True)
 
 
 def is_doc_id(value: str | None) -> bool:
@@ -123,10 +150,12 @@ def save_document(db, data: bytes, filename: str, doc_id: str | None = None, ide
     import hashlib
     from datetime import UTC, datetime
     doc_id, title = doc_id or doc_id_for(data), document_title(data, filename)
+    _drop_file(db, db[UPLOADS].find_one({"kind": DOC_KIND, "pmid": doc_id}, {"file_id": 1}))
     db[UPLOADS].replace_one({"kind": DOC_KIND, "pmid": doc_id},
                             {"kind": DOC_KIND, "pmid": doc_id, "name": Path(filename).name[:120], "title": title,
                              "sha256": hashlib.sha256(data).hexdigest(), "identified_by": identified_by,
-                             "bytes": len(data), "data": data, "created_at": datetime.now(UTC)}, upsert=True)
+                             "bytes": len(data), "file_id": _put(db, data, filename), "created_at": datetime.now(UTC)},
+                            upsert=True)
     return doc_id, title
 
 
@@ -153,6 +182,7 @@ def document_meta(db, doc_id: str) -> dict | None:
 
 
 def remove_document(db, doc_id: str) -> bool:
+    _drop_file(db, db[UPLOADS].find_one({"kind": DOC_KIND, "pmid": doc_id}, {"file_id": 1}))
     return db[UPLOADS].delete_one({"kind": DOC_KIND, "pmid": doc_id}).deleted_count == 1
 
 
@@ -163,6 +193,7 @@ def stored(db) -> list[dict]:
 
 
 def remove(db, pmid: str) -> bool:
+    _drop_file(db, db[UPLOADS].find_one({"kind": KIND, "pmid": pmid}, {"file_id": 1}))
     return db[UPLOADS].delete_one({"kind": KIND, "pmid": pmid}).deleted_count == 1
 
 
@@ -179,7 +210,7 @@ def path_for(db, pdf_dir: str | Path, pmid: str) -> Path | None:
     if not doc:
         return None
     tmp = Path(tempfile.gettempdir()) / f"researchos_v2_pdf_{pmid}.pdf"
-    tmp.write_bytes(doc["data"])
+    tmp.write_bytes(read_bytes(db, doc))
     return tmp
 
 

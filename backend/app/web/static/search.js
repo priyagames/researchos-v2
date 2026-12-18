@@ -41,6 +41,33 @@ function renderAnswer(box, md) {
   }
 }
 
+// ---------- tokens and cost per question ----------
+const STEP_LABELS = { question_scope: "Off-topic check", question_entities: "Graph lookup (entities)",
+  rewrite_followup: "Follow-up rewrite", embed_query: "Question embedding", embed_document: "Embedding",
+  rerank_scores: "Rerank", answer: "Answer" };
+const usd = (v) => (v == null ? "—" : v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(5)}` : `$${v.toFixed(4)}`);
+const num = (n) => (n ?? 0).toLocaleString();
+
+function usageView(u, note) {
+  if (!u) return null;
+  const steps = Object.entries(u.steps || {});
+  const summary = `${num(u.input_tokens)} in / ${num(u.output_tokens)} out tokens · ${plural(u.calls, "call")} · ${usd(u.cost_usd)}`
+    + (note ? ` ${note}` : "");
+  if (!steps.length) return el("div", { class: "meta usage" }, el("span", {}, summary));
+  return el("details", { class: "usage" }, el("summary", { class: "meta" }, el("span", {}, summary)),
+    el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "Step"), el("th", {}, "Model"), el("th", { class: "num" }, "Calls"),
+      el("th", { class: "num" }, "Input tokens"), el("th", { class: "num" }, "Output tokens"), el("th", { class: "num" }, "Cost"))),
+    el("tbody", {}, ...steps.map(([k, v]) => el("tr", {}, el("td", {}, STEP_LABELS[k] || k), el("td", {}, v.model),
+      el("td", { class: "num" }, v.calls), el("td", { class: "num" }, num(v.input_tokens)),
+      el("td", { class: "num" }, num(v.output_tokens)), el("td", { class: "num" }, usd(v.cost_usd)))))));
+}
+
+function answerUsage(a) {
+  if (a.cached) return a.original_usage ? usageView(a.original_usage, "(original answer; this view cost $0)")
+    : el("div", { class: "meta usage" }, el("span", {}, "Served from history · $0"));
+  return usageView(a.usage);
+}
+
 function metaLine(a) {
   const bd = Object.entries(a.study_type_breakdown || {}).map(([k, v]) => `${STUDY_LABELS[k] || k} ${v}`).join(" · ");
   const dbg = a.retrieval_debug || {};
@@ -85,7 +112,7 @@ function turnCard(a, i) {
   return el("article", { class: "card turn", "aria-current": i === selected ? "true" : "false" },
     el("div", { class: "q" }, a.question),
     sub.length ? el("div", { class: "q-meta" }, sub.join(" · ")) : null,
-    box, metaLine(a), ...notices(a), actions);
+    box, metaLine(a), answerUsage(a), ...notices(a), actions);
 }
 
 function renderThread() {
@@ -152,7 +179,8 @@ async function passages(query) {
     const r = await api("/api/search", { method: "POST", body: { query, filters: filtersFromForm(), top_k: 15,
       use_graph: $("use-graph").checked, rerank: $("use-rerank").checked } });
     const tm = Object.entries((r.retrieval_debug || {}).timings || {}).map(([k, v]) => `${k} ${v}s`).join(" · ");
-    msg.textContent = `${r.chunks.length} passages · retrieval: ${r.mode}${tm ? " · " + tm : ""}`;
+    msg.replaceChildren(`${r.chunks.length} passages · retrieval: ${r.mode}${tm ? " · " + tm : ""}`,
+      usageView(r.usage) || "");
     $("result").classList.remove("hidden");
     $("sources-card").classList.add("hidden");
     $("detail-title").textContent = `Passages for: ${query}`;
