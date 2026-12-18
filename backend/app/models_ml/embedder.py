@@ -96,10 +96,14 @@ class GeminiEmbedder:
                     raise
                 delay = self._retry_delay(exc) or min(60.0, 5.0 * 2 ** attempt)
                 if waited + delay > self.max_wait_s:
+                    asked = self._retry_delay(exc)
+                    why = (f"Gemini asked to wait {int(asked)}s, longer than EMBED_MAX_WAIT_S={int(self.max_wait_s)}s: "
+                           "usually the free tier's DAILY quota is used up" if asked and asked > self.max_wait_s
+                           else f"still rate-limited after waiting {int(waited)}s")
                     raise RuntimeError(
-                        f"Gemini rate limit/quota still exceeded after waiting {int(waited)}s (429 RESOURCE_EXHAUSTED). "
-                        "On the free tier, enable billing for this API key in AI Studio, or wait and re-run the job: "
-                        "chunks already embedded are cached and not paid for again.") from exc
+                        f"Gemini 429 RESOURCE_EXHAUSTED ({why}). Enable billing for this API key in AI Studio "
+                        "(or wait for the quota to reset), then upload the same PDF again: chunks already embedded "
+                        "are cached and not paid for again.") from exc
                 log.warning("Gemini 429 rate limit: waiting %.0fs before retrying (%d texts)", delay, len(contents))
                 self._sleep(delay)
                 waited += delay
