@@ -271,6 +271,9 @@ def _real_pdf(title="Empagliflozin and cardiac fibrosis in a test model") -> byt
 def test_own_pdf_upload_ingests_without_pubmed_and_can_be_deleted(client, svc):  # noqa: F811
     from app.db import mongo
     from app.ingestion import pdf_store
+    epmc_calls: list = []
+    real_meta = svc.epmc.metadata
+    svc.epmc.metadata = lambda *a, **k: (epmc_calls.append((a, k)), real_meta(*a, **k))[1]
     data = _real_pdf()
     r = client.post("/api/uploads/documents", headers=AUTH, files=[
         ("files", ("my paper.pdf", data, "application/pdf")),
@@ -289,7 +292,7 @@ def test_own_pdf_upload_ingests_without_pubmed_and_can_be_deleted(client, svc): 
     assert art["source"] == "upload" and art["full_text_source"] == "user_pdf"
     assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id}) > 0
     assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id, "embedding": None}) == 0
-    assert svc.epmc.calls == [] if hasattr(svc.epmc, "calls") else True  # never looked up in Europe PMC
+    assert epmc_calls == []  # a PDF without a PMID is never looked up in Europe PMC
 
     listed = client.get("/api/documents", headers=AUTH).json()["documents"]
     assert listed[0]["doc_id"] == doc_id and listed[0]["chunks"] > 0

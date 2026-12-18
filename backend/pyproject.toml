@@ -22,10 +22,11 @@ dependencies = [
   "openpyxl>=3.1",
   "google-genai>=1.40",
   "langsmith>=0.4",
+  "pymupdf>=1.24",  # PDF parsing: uploading your own PDFs is the main way documents get in
 ]
 
 [project.optional-dependencies]
-pdf = ["pymupdf>=1.24"]
+pdf = []  # kept so `pip install ".[pdf]"` in older instructions still works; pymupdf is now a core dependency
 dev = ["pytest>=8", "mongomock>=4.2", "ruff>=0.6"]
 
 [tool.setuptools.packages.find]
