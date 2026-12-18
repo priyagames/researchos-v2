@@ -111,6 +111,15 @@ class ClaudeLLM:
         text = "".join(getattr(b, "text", "") for b in resp.content).strip()
         raise StructuredOutputMissing(tool_name, resp.stop_reason, text)
 
+    def count_tokens(self, system: str, user: str, *, model: str | None = None, tool_name: str | None = None,
+                     schema: dict | None = None) -> int:
+        """Exact input tokens of a request (Anthropic's count_tokens endpoint: free, no generation)."""
+        kw: dict[str, Any] = dict(model=model or self.answer_model, system=system,
+                                  messages=[{"role": "user", "content": user}])
+        if tool_name and schema:
+            kw["tools"] = [{"name": tool_name, "description": f"Record the {tool_name} result.", "input_schema": schema}]
+        return int(self._c.messages.count_tokens(**kw).input_tokens)
+
     def ping(self) -> bool:
         try:
             self._c.models.list(limit=1)
@@ -151,6 +160,11 @@ class GeminiLLM:
             except Exception:
                 pass
             return resp
+
+    def count_tokens(self, system: str, user: str, *, model: str | None = None, tool_name: str | None = None,
+                     schema: dict | None = None) -> int:
+        resp = self._c.models.count_tokens(model=model or self.answer_model, contents=f"{system}\n\n{user}")
+        return int(resp.total_tokens)
 
     def complete(self, system, user, *, max_tokens=2000, model=None, name="complete"):
         resp = self._generate(name, model or self.answer_model, system, user, max_tokens)

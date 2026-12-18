@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     candidate_chunks_per_article: int = 8  # diversity BEFORE reranking: one long article cannot fill the pool
     full_article_top_n: int = 4  # send the COMPLETE text of this many top-ranked articles to Claude (0 = passages only)
     context_token_budget: int = 45000  # hard ceiling on the evidence sent to Claude, so a long article cannot run away
+    # hard ceiling on the answer call's REAL input tokens: Haiku 5.5 bills a prompt over 100K tokens at 5x the input
+    # price. Only when a prompt would exceed this are the lowest-ranked extra passages dropped (full articles never)
+    answer_prompt_token_limit: int = 95000
     answer_max_tokens: int = 16000  # whole articles over a large corpus produce long answers; see OutputTruncated
     force_tool_choice: bool = True  # 0 skips the forced-tool attempt models like Sonnet 5.5 reject (saves one 400)
     scope_check_first: bool = False  # True: off-topic check alone first (cheapest for off-topic questions, slower)

@@ -498,3 +498,31 @@ def test_pdfs_live_in_gridfs_so_large_files_fit(svc, tmp_path):
     # records written before GridFS (bytes inline) still read
     svc.db[pdf_store.UPLOADS].insert_one({"kind": pdf_store.KIND, "pmid": "123", "data": b"%PDF-old"})
     assert pdf_store.path_for(svc.db, tmp_path, "123").read_bytes() == b"%PDF-old"
+
+
+def test_answer_prompt_is_kept_under_the_long_prompt_price_tier(svc):
+    """Over the limit, only the lowest-ranked extra passages are dropped; complete articles are never cut;
+    under the limit nothing changes."""
+    from app.generation.answer import fit_prompt
+    full = [{"chunk_id": f"A:results:{i}", "pmid": "A", "section": "results", "section_title": "Results",
+             "full_article": True, "text": "full article text " * 200} for i in range(3)]
+    extra = [{"chunk_id": f"B{i}:results:0", "pmid": f"B{i}", "section": "results", "section_title": "Results",
+              "text": f"ranked passage {i} " * 300} for i in range(10)]
+    chunks = full + extra
+
+    class Counting:
+        answer_model = "m"
+        calls = 0
+
+        def count_tokens(self, system, user, **kw):
+            Counting.calls += 1
+            return len(user) // 3
+
+    svc._llm = Counting()
+    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=10**6)
+    assert kept == chunks and dropped == 0 and Counting.calls == 0  # far under: no count call, nothing changes
+    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=12000)
+    assert n <= 12000 and dropped > 0 and Counting.calls > 0
+    assert kept[:3] == full and kept[3:] == extra[: len(kept) - 3]  # full articles kept; lowest-ranked go first
+    kept, prompt, n, dropped = fit_prompt(svc, "q?", chunks, [], None, None, limit=100)
+    assert kept == full and n > 100  # only full articles left: kept whole, reported over the limit

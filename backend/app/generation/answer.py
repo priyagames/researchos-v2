@@ -145,12 +145,54 @@ def _fill_citation_meta(svc: Services, cites: list[Citation]) -> None:
                 c.study_type = next((t for t in a.get("study_types", []) if t != "other"), "other")
 
 
+def estimate_tokens(text: str) -> int:
+    """Upper-side estimate for scientific text (numbers, units and symbols tokenize densely)."""
+    return len(text) // 3
+
+
+def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dict], history, standalone,
+               limit: int) -> tuple[list[dict], str, int, int]:
+    """Keep the answer prompt under `limit` real input tokens, so it never crosses into Haiku 5.5's long-prompt
+    price tier. Below the limit nothing changes. Above it, the lowest-ranked passages that are NOT part of a
+    complete article are dropped, last first, until it fits; complete articles are never cut.
+    Returns (chunks, prompt, prompt_tokens, passages_dropped). The exact count (Anthropic count_tokens, free) is
+    only requested when the cheap estimate says the prompt is near the limit."""
+    llm = svc.llm
+
+    def count(prompt: str) -> int:
+        est = estimate_tokens(SYSTEM) + estimate_tokens(prompt) + 1500  # + tool schema
+        if est < 0.8 * limit or not hasattr(llm, "count_tokens"):
+            return est
+        try:
+            return llm.count_tokens(SYSTEM, prompt, model=llm.answer_model, tool_name="answer", schema=TOOL_SCHEMA)
+        except Exception:
+            return est
+
+    kept = list(chunks)
+    prompt = user_prompt(question, build_context(kept, facts), history, standalone)
+    n = count(prompt)
+    dropped = 0
+    while n > limit:
+        extra = [i for i, c in enumerate(kept) if not c.get("full_article")]
+        if not extra:
+            break  # only complete articles left: keep them whole and accept the size (reported below)
+        # drop the lowest-ranked extra passages: a few at a time, scaled to how far over the limit we are
+        k = max(1, min(len(extra), (n - limit) // 400 + 1))
+        for i in sorted(extra[-k:], reverse=True):
+            kept.pop(i)
+        dropped += k
+        prompt = user_prompt(question, build_context(kept, facts), history, standalone)
+        n = count(prompt)
+    return kept, prompt, n, dropped
+
+
 def answer_question(svc: Services, question: str, filters: dict | None = None, use_graph: bool = True,
                     rerank: bool = True, store: bool = True, retrieval: Retrieval | None = None,
                     history: list[dict] | None = None, standalone: str | None = None) -> AnswerResult:
     """history/standalone: for follow-ups. Retrieval uses the standalone question; the prompt also sees the
     earlier turns (as context, not evidence)."""
     t0 = time.time()
+    prompt_info: dict[str, Any] = {}
     search_q = standalone or question
     with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
         r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
@@ -163,12 +205,15 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             text, conflicts, gaps, insufficient, invalid, total, cites = (
                 "No passages in the corpus match this question.", [], [], True, [], 0, [])
         else:
-            ctx = build_context(r.chunks, facts)
+            r.chunks, prompt, prompt_tokens, dropped = fit_prompt(svc, question, r.chunks, facts, history, standalone,
+                                                                  svc.settings.answer_prompt_token_limit)
+            prompt_info = {"answer_prompt_tokens": prompt_tokens, "passages_dropped_for_size": dropped,
+                           "answer_prompt_over_limit": prompt_tokens > svc.settings.answer_prompt_token_limit}
             t_gen = time.time()
-            with span("generate", chunks=len(r.chunks), facts=len(facts)):
+            with span("generate", chunks=len(r.chunks), facts=len(facts), **prompt_info):
                 truncated = False
                 try:
-                    out = svc.llm.structured(SYSTEM, user_prompt(question, ctx, history, standalone), tool_name="answer",
+                    out = svc.llm.structured(SYSTEM, prompt, tool_name="answer",
                                              schema=TOOL_SCHEMA, max_tokens=svc.settings.answer_max_tokens,
                                              model=svc.llm.answer_model)
                 except StructuredOutputMissing as exc:  # model answered in prose instead of the tool: keep the prose
@@ -202,7 +247,7 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             model=svc.llm.answer_model,
             context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
                                             "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],
-            retrieval_debug={"timings": r.timings, "full_article_pmids": r.full_article_pmids,
+            retrieval_debug={**prompt_info, "timings": r.timings, "full_article_pmids": r.full_article_pmids,
                              "context_tokens": r.context_tokens, "context_chunks": len(r.chunks),
                              "pmids_pre_rerank": r.pmids_pre_rerank, "pmids_post_rerank": r.pmids_post_rerank,
                              "pmids_without_graph": r.pmids_without_graph, "graph_pmids": r.graph.get("pmids", []),
