@@ -1,0 +1,14 @@
+ResearchOS v2 (researchos-v2), derived from ResearchOS (researchoscv)
+
+This repository is derived from Medical-Graph-RAG by ImprintLab
+(https://github.com/ImprintLab/Medical-Graph-RAG), Copyright (c) 2024 Junde Wu,
+released under the MIT License (see LICENSE). The upstream code remains available in
+this repository's git history (and upstream); its design was ported in two steps:
+first to the researchos_graphrag package (Claude + PostgreSQL/pgvector), then to the
+current backend/app package (Claude + MongoDB Atlas + Neo4j AuraDB, self-hosted
+embedding and reranking models). The vendored CAMEL-AI code (Apache-2.0) was removed
+in that second step; it is no longer used. researchos-v2 then replaced the self-hosted models with API models
+(Claude Haiku 5.5 or Gemini, gemini-embedding-2, LLM reranking) and Langfuse with LangSmith.
+
+Paper: Wu et al., "Medical Graph RAG: Towards Safe Medical Large Language Model via
+Graph Retrieval-Augmented Generation", ACL 2025 (arXiv:2408.04187).

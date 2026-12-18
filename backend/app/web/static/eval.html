@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evaluation · ResearchOS</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/eval.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span>ResearchOS <small>researchos-v2</small></div>
+    <nav class="tabs" aria-label="Dashboards">
+      <a href="/ingest">Ingestion</a>
+      <a href="/search">Search</a>
+      <a href="/eval" aria-current="page">Evaluation</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="conn"><span class="dot"></span><span>connecting</span></div>
+  </header>
+  <main>
+    <h1>Evaluation</h1>
+    <p class="lede">Run the cardiovascular question set and download a review workbook for scientists.</p>
+    <section class="grid two">
+      <div class="card">
+        <div class="form-section">
+          <h2>Question workbook</h2>
+          <form id="q-form">
+            <label>Questions (.xlsx) <input type="file" name="file" accept=".xlsx" required></label>
+            <div class="row"><button type="submit">Upload</button><button type="button" id="load-btn">Load into MongoDB</button></div>
+            <div class="msg" id="q-msg" role="status"></div>
+          </form>
+          <form id="g-form">
+            <label>Expected answers (golden key points, .pdf) <input type="file" name="file" accept=".pdf" required></label>
+            <p class="hint">Upload, then click "Load into MongoDB" above so each question gets its golden key points.</p>
+            <div class="row"><button type="submit">Upload golden answers</button></div>
+            <div class="msg" id="g-msg" role="status"></div>
+          </form>
+        </div>
+        <div class="form-section">
+          <h2>Run</h2>
+          <p class="hint">Asks every question through the full pipeline (graph + hybrid + LLM rerank + answer), plus a retrieval-only run without the graph for recall comparison. Costs API tokens per question (about a cent with Haiku 5.5). With LANGSMITH_API_KEY set, the run is a LangSmith experiment with groundedness and relevance scores.</p>
+          <div class="row"><button class="primary" id="run-btn" type="button">Run evaluation</button></div>
+          <div class="msg" id="run-msg" role="status"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Latest run</h2>
+        <dl class="kv" id="latest"></dl>
+      </div>
+    </section>
+    <section class="card mt">
+      <h2>Runs</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>When</th><th>Questions</th><th class="num">Recall@10 (post-rerank)</th><th class="num">Recall@10 (no graph)</th>
+          <th class="num">Golden coverage (answer)</th><th class="num">Citation validity</th><th class="num">Mean latency s</th><th>Report</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>

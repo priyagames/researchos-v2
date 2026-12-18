@@ -1,0 +1,89 @@
+# Render Blueprint for ResearchOS v2 (researchos-v2).
+# Render Dashboard -> New -> Blueprint -> select this repository. Values marked `sync: false` are asked for once
+# at creation (and afterwards edited in the service's Environment tab); they are never stored in this file.
+# MongoDB Atlas and Neo4j AuraDB are external NEW instances (see infra/provision/); the app refuses to start
+# against the original researchoscv ones.
+#
+#   researchos-v2-api   web service: FastAPI + dashboards (/ingest, /search, /eval) + ingestion jobs.
+#                       No models service: the LLM, embeddings and reranking are API calls.
+#
+# After the first deploy:
+#   1. Copy the service's outbound IP ranges (service -> Connect -> Outbound) into the Atlas IP access list:
+#        ALLOW_IPS="<ranges>" infra/provision/atlas.sh   (never 0.0.0.0/0)
+#   2. Render Shell:  python -m app.db.bootstrap --all --wait
+#   3. Open /ingest and upload your PDFs.
+services:
+  - type: web
+    name: researchos-v2-api
+    runtime: docker
+    region: singapore            # nearest Render region to Atlas AP_SOUTH_1 (Mumbai)
+    plan: starter                # free instances sleep and would kill running ingestion jobs
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:                        # raw JATS/JSON + reports survive redeploys
+      name: researchos-v2-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: APP_NAME
+        value: researchos-v2
+      - key: DASHBOARD_PASSWORD      # random; read it in the Environment tab. Username can be anything.
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: researchos_v2
+      - key: NEO4J_URI
+        sync: false
+      - key: NEO4J_USER              # NEO4J_USERNAME from the Aura credentials file
+        sync: false
+      - key: NEO4J_PASSWORD
+        sync: false
+      - key: NEO4J_DATABASE          # from the credentials file: neo4j or the instance ID
+        sync: false
+      - key: NEO4J_INSTANCE_NAME
+        value: researchos-v2
+      - key: OLD_INSTANCE_HOSTS      # optional: host / instance id of the old researchoscv instances
+        sync: false
+      - key: LLM_PROVIDER
+        value: anthropic
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-haiku-5-5
+      - key: GEMINI_API_KEY          # embeddings (and the LLM when LLM_PROVIDER=gemini)
+        sync: false
+      - key: EMBED_BACKEND
+        value: gemini
+      - key: EMBED_MODEL
+        value: gemini-embedding-2
+      - key: EMBED_DIM
+        value: "768"
+      - key: RERANK_BACKEND
+        value: llm
+      - key: RERANK_TOP_K
+        value: "15"
+      - key: RETRIEVE_CANDIDATES
+        value: "60"
+      - key: CONTEXT_TOKEN_BUDGET
+        value: "45000"
+      - key: MAX_JOB_COST_USD
+        value: "5"
+      - key: LANGSMITH_API_KEY
+        sync: false
+      - key: LANGSMITH_PROJECT
+        value: researchos-v2
+      - key: LANGSMITH_TRACING
+        value: "true"
+      - key: RAW_DIR
+        value: /var/data/raw
+      - key: REPORTS_DIR
+        value: /var/data/reports
+      - key: PDF_DIR
+        value: /var/data/pdfs
+      - key: CONTACT_EMAIL
+        sync: false
+      - key: NCBI_API_KEY
+        sync: false

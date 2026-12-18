@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "researchos-v2"
+version = "0.3.0"
+description = "ResearchOS v2: research intelligence on MongoDB Atlas + Neo4j AuraDB with low-cost API models (Claude Haiku 5.5 / Gemini, Gemini embeddings, LLM rerank) and LangSmith evals"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+  "anthropic>=0.40",
+  "pymongo>=4.10",
+  "neo4j>=5.23",
+  "pydantic>=2.6",
+  "pydantic-settings>=2.2",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "python-multipart>=0.0.9",
+  "httpx>=0.27",
+  "defusedxml>=0.7",
+  "openpyxl>=3.1",
+  "google-genai>=1.40",
+  "langsmith>=0.4",
+]
+
+[project.optional-dependencies]
+pdf = ["pymupdf>=1.24"]
+dev = ["pytest>=8", "mongomock>=4.2", "ruff>=0.6"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.web" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+markers = ["integration: needs a real MongoDB + Neo4j (CI services; RUN_INTEGRATION=1)"]
+filterwarnings = ["ignore::DeprecationWarning:langsmith.*"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.isort]
+known-local-folder = ["conftest", "test_units"]

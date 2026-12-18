@@ -1,0 +1,33 @@
+# secrets: real values live only in .env (local) or the Render dashboard
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+neo4j-*.txt
+
+# corpus: never committed. Workbooks, PDFs, raw JATS/JSON, reports (corpus lists, eval answers) and the
+# PMID/document list all stay local or in MongoDB.
+data/
+*.xlsx
+*.xls
+*.csv
+*.pdf
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.models/
+
+# misc
+.DS_Store
+.ipynb_checkpoints
+node_modules/
+
+# local runs from inside backend/
+backend/data/

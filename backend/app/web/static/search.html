@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Search · ResearchOS</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/search.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span>ResearchOS <small>researchos-v2</small></div>
+    <nav class="tabs" aria-label="Dashboards">
+      <a href="/ingest">Ingestion</a>
+      <a href="/search" aria-current="page">Search</a>
+      <a href="/eval">Evaluation</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="conn"><span class="dot"></span><span>connecting</span></div>
+  </header>
+
+  <main class="chat-layout">
+    <aside class="card history" aria-label="Conversation history">
+      <button class="primary" type="button" id="new-chat">New conversation</button>
+      <h2 class="mt">History</h2>
+      <div id="history-list" class="history-list"><div class="empty">No conversations yet.</div></div>
+    </aside>
+
+    <div class="chat-main">
+      <h1 id="chat-title">Ask the corpus</h1>
+      <p class="lede">The best-matching articles are read in full, not as isolated passages. Human, animal, ex vivo and in vitro studies are all reported as direct evidence, grouped by study type, and every claim cites PMID and section. Ask follow-up questions in the same conversation.</p>
+
+      <section id="thread" class="thread"></section>
+
+      <section class="card">
+        <form class="ask" id="ask-form">
+          <label for="q" class="hidden">Question</label>
+          <textarea id="q" name="question" required minlength="5" maxlength="1000"
+                    placeholder="e.g. What is the role of TGF-β signaling in cardiac fibrosis and vascular remodeling?"></textarea>
+          <div class="examples" id="examples"></div>
+          <div class="row ask-actions">
+            <div class="checks">
+              <label><input type="checkbox" id="use-graph" checked> Use graph</label>
+              <label><input type="checkbox" id="use-rerank" checked> Rerank</label>
+              <label><input type="checkbox" id="full-only"> Full text only</label>
+            </div>
+            <select id="study" aria-label="Study types">
+              <option value="">All study types</option><option value="human">Human</option><option value="animal">Animal</option>
+              <option value="ex_vivo">Ex vivo</option><option value="in_vitro">In vitro</option><option value="review">Review</option>
+            </select>
+            <button type="button" id="passages-btn" title="Retrieval only: no answer generated (one small rerank call)">Passages only</button>
+            <button class="primary" type="submit" id="ask-btn">Ask</button>
+          </div>
+          <div class="msg" id="ask-msg" role="status"></div>
+        </form>
+      </section>
+
+      <section id="result" class="hidden">
+        <h2 class="mt" id="detail-title">Sources and passages</h2>
+        <div class="card" id="sources-card">
+          <h2>Cited sources</h2>
+          <div id="sources"></div>
+        </div>
+        <div class="card mt">
+          <h2>Graph facts</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Source</th><th>Relation</th><th>Target</th><th>Effect</th><th>Study type</th><th>From</th><th>Quote</th></tr></thead>
+              <tbody id="facts"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card mt">
+          <h2>Context passages</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>PMID</th><th>Section</th><th>Study type</th><th>Text</th><th class="num">Rerank</th></tr></thead>
+              <tbody id="context"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

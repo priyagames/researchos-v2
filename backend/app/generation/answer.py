@@ -1,0 +1,220 @@
+"""Claude answer + citation validation (spec §9.6-9.7).
+
+After generation, every [PMID:x §Section] is checked against the retrieved context: the PMID must be in
+the context and the section must match one of that PMID's context chunks (by section kind or title).
+Invalid citations are removed from the text and reported; the validity rate is stored for evaluation.
+"""
+from __future__ import annotations
+
+import re
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from ..core.llm import OutputTruncated, StructuredOutputMissing
+from ..core.tracing import current_trace_id, span
+from ..db import mongo
+from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, retrieve
+from ..services import Services
+from .prompts import SYSTEM, TOOL_SCHEMA, build_context, user_prompt
+
+CITE_GROUP = re.compile(r"\[(PMID:[^\]]+)\]")
+ONE_CITE = re.compile(r"PMID:\s*([A-Za-z0-9]+)\s*(?:§\s*([^;\],]+))?")
+
+
+def _n(s: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+@dataclass
+class Citation:
+    pmid: str
+    section: str
+    chunk_ids: list[str]
+    title: str | None
+    year: int | None
+    study_type: str | None
+    full_text_available: bool
+
+
+@dataclass
+class AnswerResult:
+    question: str
+    answer: str
+    citations: list[Citation]
+    graph_facts: list[dict]
+    study_type_breakdown: dict[str, int]
+    conflicts: list[str]
+    gaps: list[str]
+    insufficient_evidence: bool
+    invalid_citations: list[str]
+    citation_validity: float | None
+    abstract_only_pmids: list[str]
+    retrieval_mode: str
+    latency_s: float
+    trace_id: str | None
+    model: str
+    context: list[dict] = field(default_factory=list)
+    retrieval_debug: dict[str, Any] = field(default_factory=dict)
+    standalone_question: str | None = None
+    answer_id: str | None = None
+    off_topic: bool = False
+
+
+def fact_pseudo_chunks(facts: list[dict]) -> list[dict]:
+    """Graph facts as citable evidence: each fact names the chunk it was extracted from (pmid:section:index)."""
+    out = []
+    for f in facts:
+        cid = f.get("chunk_id") or ""
+        parts = cid.split(":")
+        if len(parts) >= 2 and f.get("pmid"):
+            out.append({"pmid": str(f["pmid"]), "section": parts[1], "section_title": parts[1], "chunk_id": cid,
+                        "study_type": f.get("study_type"), "full_text_available": f.get("full_text_available", True),
+                        "from_graph": True})
+    return out
+
+
+def validate_citations(text: str, chunks: list[dict], facts: list[dict] | None = None) -> tuple[str, list[Citation], list[str], int]:
+    by_pmid: dict[str, list[dict]] = {}
+    for c in list(chunks) + fact_pseudo_chunks(facts or []):
+        by_pmid.setdefault(str(c["pmid"]), []).append(c)
+    valid: dict[tuple[str, str], Citation] = {}
+    invalid: list[str] = []
+    total = 0
+
+    def match(pmid: str, sec: str | None) -> list[dict]:
+        cands = by_pmid.get(pmid, [])
+        if not sec:
+            return cands
+        ns = _n(sec)
+        return [c for c in cands if ns and (ns == _n(c["section"]) or ns == _n(c.get("section_title"))
+                                            or ns in _n(c.get("section_title")) or _n(c["section"]) in ns)]
+
+    def fix(m: re.Match) -> str:
+        nonlocal total
+        kept = []
+        for part in re.split(r"\s*;\s*", m.group(1)):
+            cm = ONE_CITE.search(part)
+            if not cm:
+                continue
+            total += 1
+            pmid, sec = cm.group(1), (cm.group(2) or "").strip()
+            hits = match(pmid, sec)
+            if not hits:
+                invalid.append(part.strip())
+                continue
+            key = (pmid, hits[0]["section"])
+            cit = valid.get(key)
+            if cit is None:
+                cit = valid[key] = Citation(pmid, sec or hits[0]["section"], [], hits[0].get("article_title"),
+                                            hits[0].get("article_year"), hits[0].get("study_type"),
+                                            bool(hits[0].get("article_full_text", hits[0].get("full_text_available", True))))
+            cit.chunk_ids = sorted(set(cit.chunk_ids) | {h["chunk_id"] for h in hits})
+            kept.append(f"PMID:{pmid} §{sec}" if sec else f"PMID:{pmid}")
+        return f"[{'; '.join(kept)}]" if kept else ""
+
+    cleaned = CITE_GROUP.sub(fix, text)
+    cleaned = re.sub(r"[ \t]+([.,;])", r"\1", cleaned)
+    return cleaned.strip(), list(valid.values()), invalid, total
+
+
+def _mark_fact_full_text(svc: Services, facts: list[dict]) -> None:
+    pmids = list({f["pmid"] for f in facts if f.get("pmid")})
+    if not pmids:
+        return
+    ft = {a["_id"]: a.get("full_text_available", True)
+          for a in svc.db[mongo.ARTICLES].find({"_id": {"$in": pmids}}, {"full_text_available": 1})}
+    for f in facts:
+        f["full_text_available"] = ft.get(f.get("pmid"), True)
+
+
+def _fill_citation_meta(svc: Services, cites: list[Citation]) -> None:
+    need = [c.pmid for c in cites if not c.title]
+    if not need:
+        return
+    meta = {a["_id"]: a for a in svc.db[mongo.ARTICLES].find({"_id": {"$in": need}}, {"title": 1, "year": 1, "study_types": 1,
+                                                                                          "full_text_available": 1})}
+    for c in cites:
+        a = meta.get(c.pmid)
+        if a and not c.title:
+            c.title, c.year = a.get("title"), a.get("year")
+            c.full_text_available = bool(a.get("full_text_available", c.full_text_available))
+            if not c.study_type:
+                c.study_type = next((t for t in a.get("study_types", []) if t != "other"), "other")
+
+
+def answer_question(svc: Services, question: str, filters: dict | None = None, use_graph: bool = True,
+                    rerank: bool = True, store: bool = True, retrieval: Retrieval | None = None,
+                    history: list[dict] | None = None, standalone: str | None = None) -> AnswerResult:
+    """history/standalone: for follow-ups. Retrieval uses the standalone question; the prompt also sees the
+    earlier turns (as context, not evidence)."""
+    t0 = time.time()
+    search_q = standalone or question
+    with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
+        r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
+        facts = (r.graph.get("facts") or [])[:MAX_FACTS_IN_CONTEXT]
+        _mark_fact_full_text(svc, facts)
+        if r.off_topic:  # not a biomedical question: say so plainly instead of answering from whatever matched
+            from ..retrieval.scope import MESSAGE
+            text, conflicts, gaps, insufficient, invalid, total, cites = (MESSAGE, [], [], True, [], 0, [])
+        elif not r.chunks:
+            text, conflicts, gaps, insufficient, invalid, total, cites = (
+                "No passages in the corpus match this question.", [], [], True, [], 0, [])
+        else:
+            ctx = build_context(r.chunks, facts)
+            t_gen = time.time()
+            with span("generate", chunks=len(r.chunks), facts=len(facts)):
+                truncated = False
+                try:
+                    out = svc.llm.structured(SYSTEM, user_prompt(question, ctx, history, standalone), tool_name="answer",
+                                             schema=TOOL_SCHEMA, max_tokens=svc.settings.answer_max_tokens,
+                                             model=svc.llm.answer_model)
+                except StructuredOutputMissing as exc:  # model answered in prose instead of the tool: keep the prose
+                    if not exc.text:
+                        raise
+                    out = {"answer_markdown": exc.text, "conflicts": [], "insufficient_evidence": False, "gaps": []}
+                except OutputTruncated as exc:
+                    # Keep a partial answer rather than losing the work, but never pass it off as complete.
+                    if not str(exc.partial.get("answer_markdown", "")).strip():
+                        raise
+                    out, truncated = exc.partial, True
+            text, cites, invalid, total = validate_citations(out.get("answer_markdown", ""), r.chunks, facts)
+            conflicts = [validate_citations(c, r.chunks, facts)[0] for c in out.get("conflicts", [])]
+            _fill_citation_meta(svc, cites)
+            gaps, insufficient = list(out.get("gaps", [])), bool(out.get("insufficient_evidence"))
+            if truncated:
+                gaps.append(f"This answer was cut off at the {svc.settings.answer_max_tokens}-token limit and is "
+                            f"incomplete. Raise ANSWER_MAX_TOKENS to get the whole answer.")
+            if not text.strip():
+                raise RuntimeError("the model returned an empty answer")
+            r.timings["generate"] = round(time.time() - t_gen, 2)
+        breakdown = Counter()
+        for _pmid, st in {(c.pmid, c.study_type) for c in cites}:
+            breakdown[st or "other"] += 1
+        res = AnswerResult(
+            question=question, answer=text, citations=cites, graph_facts=facts,
+            study_type_breakdown=dict(breakdown), conflicts=conflicts, gaps=gaps, insufficient_evidence=insufficient,
+            invalid_citations=invalid, citation_validity=(1 - len(invalid) / total) if total else None,
+            abstract_only_pmids=sorted({c.pmid for c in cites if not c.full_text_available}),
+            retrieval_mode=r.mode, latency_s=round(time.time() - t0, 2), trace_id=current_trace_id(),
+            model=svc.llm.answer_model,
+            context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
+                                            "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],
+            retrieval_debug={"timings": r.timings, "full_article_pmids": r.full_article_pmids,
+                             "context_tokens": r.context_tokens, "context_chunks": len(r.chunks),
+                             "pmids_pre_rerank": r.pmids_pre_rerank, "pmids_post_rerank": r.pmids_post_rerank,
+                             "pmids_without_graph": r.pmids_without_graph, "graph_pmids": r.graph.get("pmids", []),
+                             "graph_entities": [e.get("name") for e in r.graph.get("entities", [])]},
+            standalone_question=standalone if standalone and standalone != question else None,
+            off_topic=r.off_topic)
+    if store:
+        now = datetime.now(UTC)
+        doc = asdict(res)
+        doc.update(created_at=now, filters=filters or {}, use_graph=use_graph, rerank=rerank)
+        ins = svc.db[mongo.ANSWERS].insert_one(doc)
+        res.answer_id = str(ins.inserted_id)
+        svc.db[mongo.QUERIES].insert_one({"question": question, "filters": filters or {}, "answer_id": ins.inserted_id,
+                                          "created_at": now})
+    return res

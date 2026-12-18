@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ingestion · ResearchOS</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/ingest.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span>ResearchOS <small>researchos-v2</small></div>
+    <nav class="tabs" aria-label="Dashboards">
+      <a href="/ingest" aria-current="page">Ingestion</a>
+      <a href="/search">Search</a>
+      <a href="/eval">Evaluation</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="conn"><span class="dot"></span><span>connecting</span></div>
+  </header>
+
+  <main>
+    <h1>Ingestion</h1>
+    <p class="lede">Upload your own PDFs and ingest them into MongoDB Atlas and Neo4j. A PubMed article workbook is optional.</p>
+
+    <section class="grid tiles" id="tiles" aria-label="Corpus totals"></section>
+
+    <section class="grid two">
+      <div class="card">
+        <div class="form-section">
+          <h2>Your own PDFs</h2>
+          <p class="hint">Any PDF, no PMID needed. Each file becomes a document, is parsed into sections, chunked,
+            embedded and added to the graph in one job. The same file uploaded again updates the same document.</p>
+          <form id="doc-form">
+            <label>PDF files (up to 50, 40 MB each)
+              <input type="file" name="files" accept=".pdf,application/pdf" multiple required>
+            </label>
+            <div class="row"><button type="submit" class="primary">Upload and ingest</button></div>
+            <div class="msg" id="doc-msg" role="status"></div>
+          </form>
+          <div id="doc-list"></div>
+        </div>
+        <details class="form-section">
+          <summary><h2 class="inline">Optional: PubMed article workbook</h2></summary>
+        <div class="form-section">
+          <h2>1 · Article workbook <span class="hint">optional, nothing is ingested until you press Start ingestion</span></h2>
+          <form id="upload-form">
+            <label>Excel file of article links (.xlsx, up to 10 MB)
+              <input type="file" name="file" accept=".xlsx" required>
+            </label>
+            <p class="hint" id="workbook-hint">No workbook uploaded yet.</p>
+            <div class="row"><button type="submit">Upload</button></div>
+            <div class="msg" id="upload-msg" role="status"></div>
+          </form>
+        </div>
+        <div class="form-section">
+          <h2>2 · Article PDFs <span class="hint">optional</span></h2>
+          <p class="hint">For papers with no open-access full text. Europe PMC XML is always preferred; a PDF is
+            used only when there is none, and is parsed into the same sections, chunks and embeddings.</p>
+          <form id="pdf-form">
+            <label>PDF files (up to 50, 40 MB each)
+              <input type="file" name="files" accept=".pdf" multiple required>
+            </label>
+            <p class="hint">Named <code>&lt;PMID&gt;.pdf</code> if you have it; otherwise the PMID or DOI printed
+              in the PDF is used.</p>
+            <div class="row">
+              <button type="submit">Upload PDFs</button>
+              <button type="button" id="pdf-ingest-btn" class="primary" disabled>Ingest PDF articles</button>
+            </div>
+            <div class="msg" id="pdf-msg" role="status"></div>
+          </form>
+          <p class="hint">“Ingest PDF articles” processes only the articles that have a PDF, not the whole
+            workbook: parse, chunk, embed and graph, forced so a stored abstract is replaced by the paper.</p>
+          <div id="pdf-list"></div>
+        </div>
+        <div class="form-section">
+          <h2>3 · Corpus check</h2>
+          <p class="hint">Resolves PMID / PMCID / DOI for each row and checks Europe PMC for open-access full text. Run this before ingesting.</p>
+          <div class="row">
+            <button id="check-btn" type="button" class="primary">Run corpus check</button>
+            <label class="checks"><input type="checkbox" id="check-offline"> Offline (no network, predicted status)</label>
+          </div>
+          <p class="hint">Reports: <a href="/api/reports/corpus_check.xlsx">corpus_check.xlsx</a> · <a href="/api/reports/corpus_check.md">corpus_check.md</a></p>
+          <div class="msg" id="check-msg" role="status"></div>
+        </div>
+        <div class="form-section">
+          <h2>4 · Ingest</h2>
+          <p class="hint">Parse → chunk → embed (Gemini) → LLM graph extraction. Idempotent: re-running resumes and never duplicates.</p>
+          <div class="row checks">
+            <label><input type="checkbox" id="st-parse" checked> parse</label>
+            <label><input type="checkbox" id="st-embed" checked> embed</label>
+            <label><input type="checkbox" id="st-graph" checked> graph</label>
+            <label><input type="checkbox" id="ing-force"> force re-process</label>
+          </div>
+          <div class="row">
+            <label>Only the first <input type="number" id="ing-limit" value="0" min="0" max="1000"> articles (0 = all)</label>
+          </div>
+          <div class="row"><button id="ingest-btn" type="button" class="primary">Start ingestion</button></div>
+          <div class="msg" id="ingest-msg" role="status"></div>
+        </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>Articles by study type</h2>
+        <p class="hint">Every type is direct evidence; labels only group it.</p>
+        <div class="bars" id="bars"></div>
+        <div class="form-section spaced">
+          <h2>Storage</h2>
+          <dl class="kv" id="storage"></dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="jobs-h">
+      <div class="toolbar"><h2 id="jobs-h">Jobs</h2><span class="hint" id="jobs-busy"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Job</th><th>Status</th><th>Progress</th><th class="num">Failed</th><th>Started</th><th>Latest</th></tr></thead>
+          <tbody id="jobs"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card mt" aria-labelledby="docs-h">
+      <div class="toolbar">
+        <h2 id="docs-h">Articles</h2>
+        <input type="search" id="doc-q" placeholder="Filter by title or PMID" aria-label="Filter articles">
+        <select id="doc-status" aria-label="Status">
+          <option value="">All statuses</option><option>graphed</option><option>embedded</option>
+          <option>parsed</option><option>failed</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Row</th><th>PMID</th><th>Title</th><th>Year</th><th>Text</th><th>Study types</th>
+            <th>Questions</th><th>Status</th><th class="num">Studies</th><th class="num">Relations</th></tr></thead>
+          <tbody id="docs"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="docs-count"></p>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,364 @@
+"""researchos-v2: API models (Gemini embeddings, LLM reranker, Gemini LLM), the guard against the old
+researchoscv instances, standalone PDF documents, cost tracking and LangSmith tracing. No network: every
+provider client here is a fake."""
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+from test_api import AUTH, client, wait_job  # noqa: F401  (fixtures)
+
+from app.core import pricing
+from app.core.config import Settings
+
+# ---------------------------------------------------------------- settings + guard
+
+
+def test_defaults_are_the_low_cost_api_models():
+    s = Settings(_env_file=None)
+    assert (s.llm_provider, s.claude_model, s.extraction_model) == ("anthropic", "claude-haiku-5-5", "claude-haiku-5-5")
+    assert (s.embed_backend, s.embed_model, s.embed_dim) == ("gemini", "gemini-embedding-2", 768)
+    assert s.rerank_backend == "llm" and s.effective_rerank_model == "claude-haiku-5-5"
+    assert s.mongodb_db == "researchos_v2" and s.neo4j_instance_name == "researchos-v2"
+    assert s.articles_excel == "" and s.questions_file == "" and s.golden_file == ""  # nothing ingests by default
+
+
+def test_gemini_provider_switches_every_llm_role():
+    s = Settings(_env_file=None, llm_provider="gemini", gemini_model="gemini-x-lite")
+    assert s.answer_model == s.extraction_model == s.effective_rerank_model == "gemini-x-lite"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("mongodb_db", "researchoscv"),
+    ("mongodb_uri", "mongodb+srv://app:<password>@researchoscv.abcd.mongodb.net/"),
+    ("neo4j_instance_name", "researchoscv"),
+    ("neo4j_database", "research_os_cv"),
+])
+def test_refuses_the_old_researchoscv_instances(field, value):
+    s = Settings(_env_file=None, **{field: value})
+    with pytest.raises(RuntimeError, match="researchoscv"):
+        s.assert_new_instances()
+
+
+def test_refuses_listed_old_hosts_and_accepts_new_instances():
+    s = Settings(_env_file=None, neo4j_uri="neo4j+s://3a217b08.databases.neo4j.io", old_instance_hosts="3a217b08")
+    with pytest.raises(RuntimeError, match="NEO4J_URI"):
+        s.assert_new_instances()
+    Settings(_env_file=None, neo4j_uri="neo4j+s://77ffee00.databases.neo4j.io",
+             old_instance_hosts="3a217b08").assert_new_instances()
+
+
+def test_context_budget_stays_under_the_haiku_long_prompt_tier():
+    with pytest.raises(ValueError, match="CONTEXT_TOKEN_BUDGET"):
+        Settings(_env_file=None, context_token_budget=95000)
+
+
+# ---------------------------------------------------------------- pricing
+
+
+def test_pricing_tiers_overrides_and_tracking(monkeypatch):
+    assert pricing.cost("claude-haiku-5-5", 50_000, 50_000) == pytest.approx(0.03)  # $0.10 / $0.50 per 1M
+    assert pricing.cost("claude-haiku-5-5", 200_000, 0) == pytest.approx(0.10)  # long-prompt tier: $0.50/M
+    assert pricing.cost("unknown-model", 10) is None
+    monkeypatch.setenv("MODEL_PRICES", '{"gemini-x-lite": [0.1, 0.4]}')
+    assert pricing.cost("gemini-x-lite", 1_000_000, 1_000_000) == pytest.approx(0.5)
+    before = pricing.meter.total
+    with pricing.track() as t:
+        pricing.record("claude-haiku-5-5", 10_000, 1_000)
+    assert t.total == pytest.approx(0.0015) and pricing.meter.total - before == pytest.approx(0.0015)
+
+
+# ---------------------------------------------------------------- embeddings
+
+
+class FakeGenai:
+    def __init__(self, dim=768):
+        self.calls: list[dict] = []
+        self.dim = dim
+        self.models = self
+
+    def embed_content(self, model, contents, config):
+        self.calls.append({"model": model, "n": len(contents), "task": config.task_type,
+                           "dim": config.output_dimensionality})
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[float(i + 1)] * self.dim) for i in range(len(contents))])
+
+
+def test_gemini_embedder_normalizes_batches_and_sets_task_types():
+    from app.models_ml.embedder import GeminiEmbedder
+    fake = FakeGenai(768)
+    e = GeminiEmbedder("", "gemini-embedding-2", 768, batch_size=2, client=fake)
+    vecs = e.embed(["a", "b", "c"], kind="document")
+    assert len(vecs) == 3 and all(len(v) == 768 for v in vecs)
+    assert all(math.isclose(math.sqrt(sum(x * x for x in v)), 1.0, rel_tol=1e-9) for v in vecs)
+    assert [c["n"] for c in fake.calls] == [2, 1]
+    assert {c["task"] for c in fake.calls} == {"RETRIEVAL_DOCUMENT"} and {c["dim"] for c in fake.calls} == {768}
+    e.embed(["question?"], kind="query")
+    assert fake.calls[-1]["task"] == "RETRIEVAL_QUERY"
+
+
+def test_gemini_embedder_checks_the_dimension():
+    from app.models_ml.embedder import GeminiEmbedder
+    e = GeminiEmbedder("", "gemini-embedding-2", 768, client=FakeGenai(3072))
+    with pytest.raises(RuntimeError, match="EMBED_DIM=768"):
+        e.embed(["a"])
+
+
+def test_cached_embedder_pays_for_each_text_once(svc):
+    from app.db import mongo
+    from app.models_ml.embedder import CachedEmbedder, HashEmbedder
+
+    class Counting(HashEmbedder):
+        n = 0
+
+        def embed(self, texts, *, kind="document"):
+            Counting.n += len(texts)
+            return super().embed(texts, kind=kind)
+
+    c = CachedEmbedder(Counting(64), svc.db[mongo.EMBED_CACHE])
+    first = c.embed(["alpha", "beta", "alpha"])
+    assert Counting.n == 2  # duplicates within one call are embedded once
+    again = c.embed(["beta", "alpha", "gamma"])
+    assert Counting.n == 3  # stored as float32, so compare approximately
+    assert again[0] == pytest.approx(first[1], abs=1e-6) and again[1] == pytest.approx(first[0], abs=1e-6)
+    assert c.embed(["alpha"], kind="query") and Counting.n == 4  # query vectors are cached separately
+
+
+# ---------------------------------------------------------------- reranker
+
+
+class ScoringLLM:
+    extraction_model = answer_model = "fake-haiku"
+
+    def __init__(self, scores=None, fail=False):
+        self.scores, self.fail, self.calls = scores or {}, fail, []
+
+    def structured(self, system, user, *, tool_name, schema, max_tokens=4000, model=None):
+        self.calls.append((tool_name, model, user))
+        if self.fail:
+            raise RuntimeError("API down")
+        return {"scores": [{"id": i, "score": s} for i, s in self.scores.items()]}
+
+
+def test_llm_reranker_orders_by_score_and_caches():
+    from app.models_ml.reranker import LLMReranker
+    llm = ScoringLLM({0: 2, 1: 9, 2: 5})
+    r = LLMReranker(llm, "fake-haiku", chunk_tokens=50)
+    docs = ["unrelated text", "empagliflozin reduced fibrosis", "background " * 500]
+    scores = r.score("does empagliflozin reduce fibrosis?", docs)
+    assert sorted(range(3), key=lambda i: -scores[i]) == [1, 2, 0]
+    assert llm.calls[0][0] == "rerank_scores" and llm.calls[0][1] == "fake-haiku"
+    assert len(llm.calls[0][2].split()) < 200  # long passages are clipped before they are sent
+    r.score("does empagliflozin reduce fibrosis?", docs)
+    assert len(llm.calls) == 1  # second time comes from the cache
+
+
+def test_llm_reranker_sinks_skipped_ids_and_falls_back_on_failure():
+    from app.models_ml.reranker import LLMReranker, TracedReranker
+    scores = LLMReranker(ScoringLLM({0: 3}), "m").score("q", ["a", "b"])
+    assert scores[0] > scores[1]
+    fb = TracedReranker(LLMReranker(ScoringLLM(fail=True), "m")).score("q", ["a", "b", "c"])
+    assert fb == [0.0, -1.0, -2.0]  # fused order kept, question still answered
+
+
+# ---------------------------------------------------------------- Gemini LLM
+
+
+def _gemini_llm(text, finish="STOP"):
+    from app.core.llm import GeminiLLM
+    llm = GeminiLLM.__new__(GeminiLLM)
+    from google.genai import types
+    llm._types = types
+    resp = SimpleNamespace(text=text, candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name=finish))],
+                           usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=20,
+                                                          thoughts_token_count=0))
+    seen = {}
+
+    def generate_content(model, contents, config):
+        seen.update(model=model, config=config)
+        return resp
+    llm._c = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    llm.answer_model = llm.extraction_model = "gemini-x-lite"
+    return llm, seen
+
+
+def test_gemini_llm_structured_json_and_errors():
+    from app.core.llm import OutputTruncated, StructuredOutputMissing
+    llm, seen = _gemini_llm('{"in_scope": true}')
+    schema = {"type": "object", "properties": {"in_scope": {"type": "boolean"}}}
+    assert llm.structured("sys", "q", tool_name="question_scope", schema=schema) == {"in_scope": True}
+    assert seen["config"].response_mime_type == "application/json" and seen["config"].response_json_schema == schema
+    llm, _ = _gemini_llm('{"in_scope": tr', finish="MAX_TOKENS")
+    with pytest.raises(OutputTruncated):
+        llm.structured("sys", "q", tool_name="question_scope", schema=schema)
+    llm, _ = _gemini_llm("sorry, no JSON")
+    with pytest.raises(StructuredOutputMissing):
+        llm.structured("sys", "q", tool_name="question_scope", schema=schema)
+    llm, _ = _gemini_llm("plain answer")
+    assert llm.complete("sys", "q") == "plain answer"
+
+
+# ---------------------------------------------------------------- tracing
+
+
+def test_tracing_is_a_no_op_without_a_langsmith_key():
+    from app.core import tracing
+    tracing.client.cache_clear()
+    with tracing.span("x", a=1) as sp:
+        sp.update(metadata={"b": 2})
+    with tracing.generation("y", "claude-haiku-5-5") as g:
+        g.update(usage_details={"input": 1, "output": 1})
+    assert tracing.current_trace_id() is None
+    tracing.flush()
+
+
+# ---------------------------------------------------------------- standalone PDFs
+
+
+def _real_pdf(title="Empagliflozin and cardiac fibrosis in a test model") -> bytes:
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page()
+    lines = [title, "", "Abstract", "Empagliflozin reduced cardiac fibrosis in TAC mice in this synthetic test.",
+             "", "Methods", "Mice underwent transverse aortic constriction and received empagliflozin daily.",
+             "", "Results", "Fibrosis area fell by 40 percent compared with vehicle in treated mice.",
+             "Collagen deposition was lower and ejection fraction was preserved."]
+    page.insert_text((72, 72), "\n".join(lines), fontsize=10)
+    doc.set_metadata({"title": title})
+    return doc.tobytes()
+
+
+def test_own_pdf_upload_ingests_without_pubmed_and_can_be_deleted(client, svc):  # noqa: F811
+    from app.db import mongo
+    from app.ingestion import pdf_store
+    data = _real_pdf()
+    r = client.post("/api/uploads/documents", headers=AUTH, files=[
+        ("files", ("my paper.pdf", data, "application/pdf")),
+        ("files", ("notes.txt", b"hello", "text/plain")),
+    ])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    doc_id = body["doc_ids"][0]
+    assert pdf_store.is_doc_id(doc_id) and doc_id == pdf_store.doc_id_for(data)
+    ok = {x["name"]: x for x in body["results"]}
+    assert ok["my paper.pdf"]["title"].startswith("Empagliflozin") and ok["notes.txt"]["ok"] is False
+    assert body["job_id"]
+    job = wait_job(client, body["job_id"])
+    assert job["status"] == "done", job
+    art = svc.db[mongo.ARTICLES].find_one({"_id": doc_id})
+    assert art["source"] == "upload" and art["full_text_source"] == "user_pdf"
+    assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id}) > 0
+    assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id, "embedding": None}) == 0
+    assert svc.epmc.calls == [] if hasattr(svc.epmc, "calls") else True  # never looked up in Europe PMC
+
+    listed = client.get("/api/documents", headers=AUTH).json()["documents"]
+    assert listed[0]["doc_id"] == doc_id and listed[0]["chunks"] > 0
+
+    # same file again -> same document, not a second copy
+    again = client.post("/api/uploads/documents", headers=AUTH,
+                        files=[("files", ("renamed.pdf", data, "application/pdf"))], data={"ingest_now": "false"})
+    assert again.json()["doc_ids"] == [doc_id] and again.json()["job_id"] is None
+    assert len(client.get("/api/documents", headers=AUTH).json()["documents"]) == 1
+
+    d = client.delete(f"/api/documents/{doc_id}", headers=AUTH)
+    assert d.status_code == 200, d.text
+    assert svc.db[mongo.ARTICLES].count_documents({"_id": doc_id}) == 0
+    assert svc.db[mongo.CHUNKS].count_documents({"pmid": doc_id}) == 0
+    assert any("DETACH DELETE" in w[0] for w in svc.fake_graph.writes)
+    assert client.delete(f"/api/documents/{doc_id}", headers=AUTH).status_code == 404
+    assert client.delete("/api/documents/123456", headers=AUTH).status_code == 400
+
+
+def test_ingest_without_a_workbook_is_a_clear_400(client):  # noqa: F811
+    r = client.post("/api/ingest", headers=AUTH, json={})
+    assert r.status_code == 400 and "upload" in r.json()["detail"]
+
+
+def test_job_budget_cap_stops_new_articles(svc, monkeypatch):
+    from app.ingestion.corpus_check import CorpusEntry
+    from app.ingestion.pipeline import Ingestor
+    svc.settings.max_job_cost_usd = 0.01
+    ing = Ingestor(svc)
+    ing._spend_start = pricing.meter.total - 1.0  # pretend this job already spent $1
+    t = CorpusEntry(1, None, None, "900001", None, None, None, "none", "pending", None, [], None, "api")
+    assert "MAX_JOB_COST_USD" in ing._safe_run_one(t, ("parse",), False)["skipped"]
+
+
+# ---------------------------------------------------------------- LangSmith evals (fake LangSmith client)
+
+
+class FakeLS:
+    def __init__(self):
+        self.examples: list[SimpleNamespace] = []
+        self.ds = SimpleNamespace(id="ds1")
+
+    def has_dataset(self, dataset_name):
+        return bool(self.examples)
+
+    def read_dataset(self, dataset_name):
+        return self.ds
+
+    def create_dataset(self, name, description=""):
+        self.name = name
+        return self.ds
+
+    def list_examples(self, dataset_id=None, dataset_name=None):
+        return list(self.examples)
+
+    def create_examples(self, dataset_id, examples):
+        for e in examples:
+            self.examples.append(SimpleNamespace(id=f"e{len(self.examples)}", **e))
+
+    def update_example(self, eid, inputs, outputs, metadata):
+        ex = next(e for e in self.examples if e.id == eid)
+        ex.inputs, ex.outputs, ex.metadata = inputs, outputs, metadata
+
+    def read_project(self, project_name):
+        return SimpleNamespace(url=f"https://smith.langchain.com/o/x/projects/p/{project_name}")
+
+
+def fake_evaluate(target, data, evaluators, experiment_prefix, metadata, client, max_concurrency):  # noqa: F811
+    out = []
+    for ex in data:
+        run = SimpleNamespace(outputs=target(ex.inputs))
+        results = []
+        for ev in evaluators:
+            for r in ev(run, ex)["results"]:
+                results.append(SimpleNamespace(key=r["key"], score=r["score"]))
+        out.append({"run": run, "evaluation_results": {"results": results}})
+    return type("Results", (), {"__iter__": lambda self: iter(out), "experiment_name": f"{experiment_prefix}-abc"})()
+
+
+def test_langsmith_experiment_syncs_dataset_scores_and_returns_rows(monkeypatch, svc):
+    import langsmith
+
+    from app.eval import langsmith_eval as le
+    fake = FakeLS()
+    monkeypatch.setattr(le, "client", lambda: fake)
+    monkeypatch.setattr(langsmith, "evaluate", fake_evaluate)
+    qs = [{"q_id": "Q1", "question": "Does empagliflozin reduce cardiac fibrosis?", "expected_pmids": ["900002"],
+           "golden_key_points": [], "expected_study_types": ["animal"]}]
+
+    def ask(question, use_graph=True, answer=True):
+        dbg = {"pmids_pre_rerank": ["900002"], "pmids_post_rerank": ["900002"], "timings": {}}
+        if not answer:
+            return {"retrieval_debug": dbg}
+        return {"answer": "Yes [900002].", "citations": [{"pmid": "900002"}], "citation_validity": 1.0,
+                "invalid_citations": [], "study_type_breakdown": {"animal": 1}, "abstract_only_pmids": [],
+                "retrieval_debug": dbg, "latency_s": 1.2, "_evidence_text": "Empagliflozin reduced fibrosis",
+                "_cost_usd": 0.004}
+
+    class Judge:
+        def structured(self, system, user, *, tool_name, schema, max_tokens=800, model=None):
+            return {"score": 0.9, "reason": "fine"}
+
+    rows, url = le.run_experiment(qs, ask, svc.settings, llm=Judge(), prefix="t")
+    assert le.dataset_name(svc.settings) == "researchos-v2-questions"
+    assert fake.examples[0].inputs == {"q_id": "Q1", "question": qs[0]["question"]}
+    assert rows[0]["recall@5_post_rerank"] == 1.0 and rows[0]["study_type_coverage"] == 1.0
+    assert rows[0]["cost_usd"] == 0.004
+    assert rows[0]["groundedness"] == 0.9 and rows[0]["answer_relevance"] == 0.9
+    assert url.endswith("t-abc")
+    # re-pushing an unchanged question creates no duplicate example
+    le.push_dataset(qs, svc.settings, fake)
+    assert len(fake.examples) == 1

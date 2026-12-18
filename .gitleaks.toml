@@ -1,0 +1,15 @@
+title = "researchos-v2 gitleaks config"
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mongodb-uri-with-password"
+description = "MongoDB connection string with an inline password"
+regex = '''mongodb(\+srv)?://[^:\s/]+:([^@\s<>]{6,})@'''
+secretGroup = 2
+keywords = ["mongodb"]
+
+[allowlist]
+description = "placeholders in examples and docs"
+regexes = ['''<password>''', '''researchos-v2-local''']
+paths = ['''infra/\.env\.example''', '''backend/tests/.*''']

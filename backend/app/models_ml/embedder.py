@@ -1,0 +1,156 @@
+"""Embeddings through the Gemini API (no self-hosted models).
+
+Backends (EMBED_BACKEND):
+- gemini: gemini-embedding-2 at EMBED_DIM (768 by default). Vectors at any size other than 3072 are not
+  normalized by the API, so every vector is L2-normalized here. Chunks use task type RETRIEVAL_DOCUMENT and
+  questions RETRIEVAL_QUERY.
+- hash: deterministic, offline; tests only, not semantically meaningful.
+
+`CachedEmbedder` (wired in services.py) stores each vector under sha256(model + dim + kind + text), so
+re-ingesting the same PDF or re-running an eval does not pay for the same embedding twice.
+The dimension always comes from EMBED_DIM and is checked against what the API returns.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from functools import lru_cache
+from typing import Protocol
+
+from ..core import pricing
+from ..core.config import Settings, get_settings
+from ..core.tracing import embedding
+
+
+class Embedder(Protocol):
+    dim: int
+    name: str
+
+    def embed(self, texts: Sequence[str], *, kind: str = "document") -> list[list[float]]: ...
+
+
+def _check(name: str, got: int, want: int) -> None:
+    if got != want:
+        raise RuntimeError(f"{name} produces {got}-d vectors but EMBED_DIM={want}")
+
+
+def _unit(v: list[float]) -> list[float]:
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+def approx_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+class GeminiEmbedder:
+    TASK = {"document": "RETRIEVAL_DOCUMENT", "query": "RETRIEVAL_QUERY"}
+
+    def __init__(self, api_key: str, model: str, dim: int, batch_size: int = 50, client=None):
+        from google.genai import types
+        self._types = types
+        if client is None:
+            from google import genai
+            if not api_key:
+                raise RuntimeError("EMBED_BACKEND=gemini needs GEMINI_API_KEY")
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=6)))
+        self._c = client
+        self.dim, self.name, self.batch_size = dim, model, max(1, min(batch_size, 100))
+
+    def embed(self, texts, *, kind="document"):
+        texts = list(texts)
+        out: list[list[float]] = []
+        cfg = self._types.EmbedContentConfig(task_type=self.TASK.get(kind, "RETRIEVAL_DOCUMENT"),
+                                             output_dimensionality=self.dim)
+        for i in range(0, len(texts), self.batch_size):
+            batch = texts[i:i + self.batch_size]
+            resp = self._c.models.embed_content(model=self.name, contents=batch, config=cfg)
+            vecs = [list(e.values) for e in resp.embeddings]
+            if len(vecs) != len(batch):
+                raise RuntimeError(f"{self.name} returned {len(vecs)} vectors for {len(batch)} texts")
+            for v in vecs:
+                _check(self.name, len(v), self.dim)
+            out.extend(_unit(v) for v in vecs)
+        return out
+
+
+class HashEmbedder:
+    """Character-trigram hashing. Tests and CI only."""
+
+    def __init__(self, dim: int = 256):
+        self.dim, self.name = dim, "hash"
+
+    def _vec(self, text: str) -> list[float]:
+        v = [0.0] * self.dim
+        t = f"  {re.sub(r'[^a-z0-9 ]', ' ', text.lower())}  "
+        for i in range(len(t) - 2):
+            v[int(hashlib.md5(t[i:i + 3].encode()).hexdigest()[:8], 16) % self.dim] += 1.0
+        return _unit(v)
+
+    def embed(self, texts, *, kind="document"):
+        return [self._vec(t) for t in texts]
+
+
+class TracedEmbedder:
+    """One LangSmith embedding run per call, with an estimated token count and cost (the Gemini API does not
+    report token usage for embeddings, so tokens are estimated as characters / 4)."""
+
+    def __init__(self, inner: Embedder):
+        self.inner, self.dim, self.name = inner, inner.dim, inner.name
+
+    def embed(self, texts, *, kind="document"):
+        texts = list(texts)
+        with embedding("embed", self.name, kind=kind, n=len(texts)) as run:
+            vecs = self.inner.embed(texts, kind=kind)
+            tokens = sum(approx_tokens(t) for t in texts)
+            if self.name != "hash":
+                pricing.record(self.name, tokens)
+            run.update(usage_details={"input": tokens, "output": 0})
+            return vecs
+
+
+class CachedEmbedder:
+    """Mongo-backed cache in front of any embedder; only the texts not seen before reach the API."""
+
+    def __init__(self, inner: Embedder, collection):
+        self.inner, self.dim, self.name, self._col = inner, inner.dim, inner.name, collection
+
+    def key(self, text: str, kind: str) -> str:
+        return hashlib.sha256(f"{self.name}|{self.dim}|{kind}|{text}".encode()).hexdigest()
+
+    def embed(self, texts, *, kind="document"):
+        from ..db.mongo import from_stored_vector, to_stored_vector
+        texts = list(texts)
+        keys = [self.key(t, kind) for t in texts]
+        found = {d["_id"]: from_stored_vector(d["v"]) for d in self._col.find({"_id": {"$in": list(set(keys))}})}
+        missing = [i for i, k in enumerate(keys) if found.get(k) is None]
+        if missing:
+            todo = list(dict.fromkeys(keys[i] for i in missing))
+            text_of = {keys[i]: texts[i] for i in missing}
+            vecs = self.inner.embed([text_of[k] for k in todo], kind=kind)
+            now = datetime.now(UTC)
+            for k, v in zip(todo, vecs, strict=True):
+                found[k] = v
+                self._col.update_one({"_id": k}, {"$set": {"v": to_stored_vector(v), "model": self.name,
+                                                           "dim": self.dim, "at": now}}, upsert=True)
+        return [found[k] for k in keys]
+
+
+def build_embedder(s: Settings) -> Embedder:
+    b = s.embed_backend
+    if b == "hash":
+        inner: Embedder = HashEmbedder(s.embed_dim)
+    elif b == "gemini":
+        inner = GeminiEmbedder(s.gemini_api_key.get_secret_value(), s.embed_model, s.embed_dim, s.embed_batch_size)
+    else:
+        raise ValueError(f"unknown EMBED_BACKEND={b!r} (gemini | hash)")
+    return TracedEmbedder(inner)
+
+
+@lru_cache
+def get_embedder() -> Embedder:
+    return build_embedder(get_settings())

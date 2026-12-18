@@ -1,0 +1,148 @@
+"""Prompts for grounded answers (spec §9.6). Evidence is grouped by study type, every claim is cited
+as [PMID:xxxx §Section], and abstract-only sources are labelled.
+
+The best-ranked articles are supplied COMPLETE (every section, in document order), so the answer must account
+for every study they contain. Articles supplied whole are marked in the context and listed for the model.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
+               ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
+
+PROMPT_VERSION = "4"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+
+SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
+given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
+have the whole paper, section by section.
+
+Coverage:
+- Read every section of each complete article before writing, and account for EVERY study it reports. Work through
+  the article in order - abstract, methods, results, tables, figures, discussion - and carry each distinct
+  experiment into the answer. A study is not optional because it is small, negative, secondary to the paper's main
+  claim, or reported only in a table or figure legend.
+- Before writing, list for yourself every distinct study, mechanism, pathway, target and model in the evidence that
+  bears on the question, and cover each one. For mechanism questions, name each pathway family explicitly (for
+  example NO/cGMP, PI3K-AKT, MAPK, NF-kB, TGF-beta/SMAD, BMP/BMPR, Notch, endothelin) and the functional
+  consequences (NO, ROS, adhesion molecules, permeability, vascular tone), but only when the evidence supports them.
+- End with a short "Not covered by the retrieved evidence" line naming important aspects of the question that the
+  evidence does not address. Do not fill those gaps from your own knowledge.
+
+Study types - all are direct evidence:
+- Human, animal, ex vivo and in vitro studies are ALL direct experimental evidence and all carry equal standing as
+  findings. Report each one on its own terms. Never downgrade, summarise away or omit a study because it is in
+  animals, in tissue or in cells, and never present such a study as mere background or context for a human finding.
+- Organise the answer under these headings, in this order, using only headings that have evidence: "Human",
+  "Animal", "Ex vivo", "In vitro", "Reviews and meta-analyses". Put each study under the heading matching the
+  material it was done in. An article that reports studies in several materials appears under each heading.
+- Give the design, species or model, and sample size whenever the article states them, plus the direction and size
+  of the effect.
+- Mark any finding the cited article attributes to OTHER work rather than performing itself. Write
+  "(reported in review)" when that article is marked REVIEW ARTICLE, and "(cited from other work)" when it is not,
+  so the label never calls a primary research paper a review. Use these for attributed findings only; each is a
+  statement of where the result came from, never a reason to give it less weight or less detail.
+
+Citations:
+- Cite every factual sentence with keys exactly as given in the evidence, e.g. [PMID:12345 §Results]. Never cite
+  from memory.
+- If a source is marked ABSTRACT ONLY, write "(abstract only)" after its citation.
+- State where findings conflict (between studies or between models) and where evidence is insufficient.
+
+Style: write for scientists. Be concise and specific. Write only about the science. Never mention this system or
+how the evidence reached you: no "retrieved", "passages", "context", "graph facts", "extracted findings",
+"the text is truncated" or similar. If a piece of evidence is unusable, leave it out silently rather than
+describing it."""
+
+TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer_markdown": {"type": "string", "description": "The answer, with citations, grouped by study type."},
+        "conflicts": {"type": "array", "items": {"type": "string"},
+                      "description": "Conflicting findings, each with its citations."},
+        "insufficient_evidence": {"type": "boolean"},
+        "gaps": {"type": "array", "items": {"type": "string"}, "description": "Parts of the question the evidence does not answer."},
+    },
+    "required": ["answer_markdown", "conflicts", "insufficient_evidence"],
+}
+
+
+def _review_tag(chunk: dict) -> str:
+    """Marks a review article, so an attributed finding is labelled "(reported in review)" only when it is one."""
+    return " REVIEW ARTICLE" if "review" in (chunk.get("article_study_types") or []) else ""
+
+
+def section_label(section: str | None, section_title: str | None = None) -> str:
+    """Readable section name for a citation key: the article's own heading, else the section kind in title case."""
+    sec = (section_title or "").strip() or (section or "").strip() or "Text"
+    return sec if any(ch.isupper() for ch in sec) else sec.title()
+
+
+def cite_key(chunk: dict) -> str:
+    sec = section_label(chunk.get("section"), chunk.get("section_title"))
+    sec = sec.replace("]", ")").replace("[", "(")[:60]
+    return f"[PMID:{chunk['pmid']} §{sec}]"
+
+
+def build_context(chunks: list[dict], facts: list[dict]) -> str:
+    """Complete articles first, each whole and in document order; then ranked passages from further articles."""
+    labels = dict(GROUP_ORDER)
+    parts: list[str] = []
+    full = [c for c in chunks if c.get("full_article")]
+    rest = [c for c in chunks if not c.get("full_article")]
+
+    if full:
+        by_pmid: dict[str, list[dict]] = defaultdict(list)
+        for c in full:
+            by_pmid[c["pmid"]].append(c)
+        parts.append("## Complete articles\nThe whole text of each article follows, section by section, in the order "
+                     "the authors wrote it. Account for every study each one reports.")
+        for pmid, cs in by_pmid.items():
+            a = cs[0]
+            ft = "" if a.get("article_full_text", a.get("full_text_available", True)) else " ABSTRACT ONLY"
+            types = [labels.get(t, t) for t in dict.fromkeys(c.get("study_type") for c in cs) if t and t != "other"]
+            head = (f"### COMPLETE ARTICLE PMID:{pmid}{ft}{_review_tag(a)} — "
+                    f"{a.get('article_title') or ''} ({a.get('article_year') or 'n.d.'})")
+            if types:
+                head += f"\nStudies in this article: {', '.join(types)}"
+            parts.append(head)
+            for c in cs:
+                parts.append(f"{cite_key(c)}\n{c['text']}")
+
+    if rest:
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for c in rest:
+            groups[c.get("study_type") or "other"].append(c)
+        parts.append("## Further passages from other articles (extracts, not whole articles)")
+        for key, label in GROUP_ORDER:
+            if not groups.get(key):
+                continue
+            parts.append(f"### {label} evidence")
+            for c in groups[key]:
+                ft = "" if c.get("article_full_text", c.get("full_text_available", True)) else " ABSTRACT ONLY"
+                parts.append(f"{cite_key(c)}{ft}{_review_tag(c)} {c.get('article_title') or ''} "
+                             f"({c.get('article_year') or 'n.d.'})\n{c['text']}")
+
+    if facts:
+        parts.append("## Summary findings from these same articles (cite the key shown)")
+        for f in facts:
+            bits = [f"{f['source']} -{f['rel']}-> {f['target']}"]
+            for k in ("direction", "effect_size", "p_value", "study_type"):
+                if f.get(k):
+                    bits.append(f"{k}={f[k]}")
+            sec = (f.get("chunk_id") or "::").split(":")[1] if f.get("chunk_id") else "?"
+            ft = " ABSTRACT ONLY" if f.get("full_text_available") is False else ""
+            parts.append(f"- {'; '.join(bits)} [PMID:{f['pmid']} §{section_label(sec)}]{ft}")
+    return "\n\n".join(parts)
+
+
+def user_prompt(question: str, context: str, history: list[dict] | None = None,
+                standalone: str | None = None) -> str:
+    """history: earlier turns of this conversation ({question, answer}); context for follow-ups, never evidence."""
+    head = ""
+    if history:
+        turns = "\n\n".join(f"Earlier question: {h['question']}\nEarlier answer (excerpt): {h['answer']}" for h in history)
+        head = ("Earlier in this conversation (context only: do not cite it and do not repeat it; use it to understand "
+                "what the new question refers to, and build on it without restating it):\n\n" + turns + "\n\n---\n\n")
+    q = question if not standalone or standalone == question else f"{question}\n(Interpreted as: {standalone})"
+    return f"{head}Question: {q}\n\nEvidence:\n\n{context}\n\nWrite the answer now."

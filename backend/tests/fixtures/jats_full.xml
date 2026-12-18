@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<!-- SYNTHETIC test article; not a real publication -->
+<article article-type="research-article">
+<front>
+ <journal-meta><journal-title-group><journal-title>Synthetic Journal of Cardiology</journal-title></journal-title-group></journal-meta>
+ <article-meta>
+  <article-id pub-id-type="pmid">900002</article-id>
+  <article-id pub-id-type="pmc">PMC900002</article-id>
+  <article-id pub-id-type="doi">10.9999/SYN.2024.002</article-id>
+  <title-group><article-title>Synthetic study: empagliflozin attenuates fibrosis after transverse aortic constriction in mice</article-title></title-group>
+  <contrib-group><contrib contrib-type="author"><name><surname>Doe</surname><given-names>Jane</given-names></name></contrib></contrib-group>
+  <pub-date><year>2024</year></pub-date>
+  <abstract><p>Empagliflozin reduced cardiac fibrosis in mice after transverse aortic constriction (TAC).</p></abstract>
+ </article-meta>
+</front>
+<body>
+ <sec><title>Introduction</title><p>Cardiac fibrosis drives heart failure. Prior work suggested TGF-beta signalling is involved.</p></sec>
+ <sec><title>Materials and Methods</title>
+  <p>Male C57BL/6 mice underwent transverse aortic constriction (TAC) and received empagliflozin for 4 weeks.</p>
+  <sec><title>Ex vivo perfusion</title><p>Isolated hearts were perfused ex vivo in Langendorff mode.</p></sec>
+  <table-wrap id="t1"><label>Table 1</label><caption><p>Baseline characteristics</p></caption>
+   <table><thead><tr><th>Group</th><th>n</th><th>EF (%)</th></tr></thead>
+   <tbody><tr><td>Sham</td><td>8</td><td>62</td></tr><tr><td>TAC + empagliflozin</td><td>10</td><td>51</td></tr></tbody></table></table-wrap>
+ </sec>
+ <sec><title>Results</title>
+  <p>Empagliflozin reduced cardiac fibrosis in TAC mice. Isolated hearts perfused ex vivo showed improved contractility with empagliflozin.</p>
+  <fig id="f1"><label>Figure 1</label><caption><p>Collagen area fraction by treatment group.</p></caption></fig>
+ </sec>
+ <sec><title>Discussion</title><p>These data support antifibrotic effects of SGLT2 inhibition.</p></sec>
+ <sec><title>Acknowledgements</title><p>We thank nobody.</p></sec>
+</body>
+<back><ref-list><ref><mixed-citation>Ref 1.</mixed-citation></ref></ref-list></back>
+</article>
