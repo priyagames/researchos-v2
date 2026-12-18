@@ -659,3 +659,22 @@ def test_judge_evidence_loads_cited_passages_missing_from_retrieval(svc):
     r = NS(chunks=[{"chunk_id": "X:results:0", "pmid": "X", "section": "results", "text": "other"}], graph={})
     ev = judge_evidence(r, [{"pmid": "36017548", "chunk_ids": ["36017548:results:2"]}], db=svc.db)
     assert ev.startswith("[PMID:36017548 §Results] (cited)\nguideline passage")
+
+
+def test_graph_facts_bring_their_source_passage_when_the_article_is_absent(svc):
+    """A fact from an article with no passage in the evidence brings the passage it was extracted from."""
+    from app.db import mongo
+    from app.generation.answer import fact_source_passages
+    svc.db[mongo.ARTICLES].insert_one({"_id": "36017548", "title": "2022 ESC/ERS guidelines", "year": 2022})
+    svc.db[mongo.CHUNKS].insert_many([
+        {"_id": "36017548:results:4", "chunk_id": "36017548:results:4", "pmid": "36017548", "section": "results",
+         "section_title": "Results", "text": "Sotatercept reduced PVR in a phase 2 trial.", "embedding": [0.1]},
+        {"_id": "A:results:0", "chunk_id": "A:results:0", "pmid": "A", "section": "results", "text": "x"}])
+    chunks = [{"chunk_id": "A:results:1", "pmid": "A", "section": "results", "text": "in evidence"}]
+    facts = [{"pmid": "36017548", "chunk_id": "36017548:results:4", "source": "Sotatercept", "rel": "AFFECTS"},
+             {"pmid": "A", "chunk_id": "A:results:0"},          # article already in the evidence: nothing added
+             {"pmid": "B", "chunk_id": "B:results:9"}]          # chunk not stored: skipped
+    out = fact_source_passages(svc, facts, chunks, limit=8)
+    assert [c["chunk_id"] for c in out] == ["36017548:results:4"]
+    assert out[0]["article_title"] == "2022 ESC/ERS guidelines" and out[0]["from_graph_fact"] and "embedding" not in out[0]
+    assert fact_source_passages(svc, facts, chunks, limit=0) == []

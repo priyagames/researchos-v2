@@ -385,7 +385,8 @@ def main(argv: list[str] | None = None) -> int:
 
 COMPARE_ALLOWED = ("llm_provider", "claude_model", "claude_extraction_model", "gemini_model", "gemini_extraction_model",
                    "rerank_model", "rerank_backend", "rerank_top_k", "retrieve_candidates", "max_chunks_per_article",
-                   "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens")
+                   "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens",
+                   "graph_fact_passages")
 
 
 def compare_services(svc, pairs: list[str]):
