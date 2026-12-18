@@ -629,3 +629,20 @@ def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
     uncovered, cov = summary_coverage_of(summary, rows)
     assert uncovered == [2] and cov == round(2 / 3, 3)  # the Discussion finding is listed, not lost
     assert summary_coverage_of("", []) == ([], None)
+
+
+def test_judges_get_labelled_evidence_with_cited_passages_first():
+    """The groundedness / rubric judges must see what the answer cited, labelled like its citations; a plain
+    50-60K-character prefix hid most of a 75-95K-token context and had no labels to check citations against."""
+    from types import SimpleNamespace as NS
+
+    from app.eval.run_eval import judge_evidence
+    chunks = [{"chunk_id": f"P{i}:results:0", "pmid": f"P{i}", "section": "results", "section_title": "Results",
+               "text": f"passage {i} " + "x" * 3000} for i in range(60)]
+    r = NS(chunks=chunks, graph={"facts": [{"pmid": "P1", "source": "BMPR2", "rel": "AFFECTS", "target": "PAH",
+                                            "evidence": "loss of BMPR2"}]})
+    cits = [{"pmid": "P59", "section": "Results", "chunk_ids": ["P59:results:0"]}]  # the LAST-ranked passage
+    ev = judge_evidence(r, cits, limit=20000)
+    assert ev.startswith("[PMID:P59 §Results] (cited)\npassage 59")  # cited first, labelled
+    assert "[PMID:P0 §Results]\npassage 0" in ev and "passage 30" not in ev  # then the rest, up to the limit
+    assert "[graph fact PMID:P1] BMPR2 AFFECTS PAH" in ev

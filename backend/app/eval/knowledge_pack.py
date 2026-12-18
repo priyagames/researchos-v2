@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db import mongo
+from .run_eval import JUDGE_EVIDENCE_CHARS
 
 log = logging.getLogger(__name__)
 
@@ -108,7 +109,8 @@ def rubric_prompt(q: dict, answer: str, citations: list[dict], evidence: str) ->
         f"KEY POINTS (required ones weigh most):\n{json.dumps(q.get('pack_key_points') or [], indent=1)}\n\n"
         f"EXPECTED SOURCES:\n{json.dumps(q.get('expected_sources') or [], indent=1)}\n\n"
         f"EVALUATION CRITERIA: {q.get('evaluation_criteria')}\nTAGS: {q.get('tags')}\n\n"
-        f"EVIDENCE THE ASSISTANT WAS GIVEN:\n{evidence[:50000]}\n\nANSWER:\n{answer[:20000]}\n\nCITATIONS:\n{cites}\n\n"
+        "EVIDENCE THE ASSISTANT WAS GIVEN (labelled like its citations; cited passages first):\n"
+        f"{evidence[:JUDGE_EVIDENCE_CHARS]}\n\nANSWER:\n{answer[:20000]}\n\nCITATIONS:\n{cites}\n\n"
         f"Score each dimension 0, 1 or 2 ({json.dumps(rub.get('scale') or {})}):\n"
         f"{json.dumps(rub.get('dimensions') or {d: '' for d in DEFAULT_DIMENSIONS}, indent=1)}\n\n"
         f"Hard-fail rules (hard_fail=true if any is broken): {json.dumps(rub.get('hard_fail_rules') or [])}\n"

@@ -60,6 +60,36 @@ def evidence_text(r) -> str:
     return " ".join(c.get("text", "") for c in r.chunks) + " " + facts
 
 
+JUDGE_EVIDENCE_CHARS = 160_000  # ~40K tokens: the cited passages always fit; ~$0.004 per judge call with Haiku 5.5
+
+
+def judge_evidence(r, citations: list[dict], limit: int = JUDGE_EVIDENCE_CHARS) -> str:
+    """Evidence for the LLM judges, labelled exactly like the answer's citations ("[PMID:x §Section]"), with the
+    passages the answer CITED first, then the rest of what it was given, until `limit`. Without labels a judge
+    cannot check citation correctness, and a plain prefix of the evidence hides most of what the answer used."""
+    by_id = {c["chunk_id"]: c for c in r.chunks}
+    cited: list[str] = []
+    for cit in citations or []:
+        for cid in cit.get("chunk_ids") or []:
+            if cid in by_id and cid not in cited:
+                cited.append(cid)
+    order = cited + [cid for cid in by_id if cid not in set(cited)]
+    parts, used = [], 0
+    for cid in order:
+        c = by_id[cid]
+        block = f"[PMID:{c['pmid']} §{c.get('section_title') or c.get('section') or ''}]" \
+                f"{' (cited)' if cid in cited else ''}\n{c.get('text', '')}"
+        if used + len(block) > limit:
+            if cid in cited:  # never drop a cited passage silently: cut it instead
+                parts.append(block[: max(0, limit - used)])
+            break
+        parts.append(block)
+        used += len(block) + 2
+    facts = [f"[graph fact PMID:{f.get('pmid')}] {f.get('source')} {f.get('rel')} {f.get('target')}: "
+             f"{f.get('evidence') or ''}" for f in (r.graph.get("facts") or [])[:25]]
+    return "\n\n".join(parts + facts)
+
+
 def in_process_ask(use_cache: bool = True, svc=None) -> Callable[..., dict]:
     from dataclasses import asdict
 
@@ -86,10 +116,16 @@ def in_process_ask(use_cache: bool = True, svc=None) -> Callable[..., dict]:
         if key:
             hit = cache.find_one({"_id": key})
             if hit:
-                return {**hit["result"], "_cached": True}
+                res = {**hit["result"], "_cached": True}
+                if not res.get("_judge_evidence"):  # cached before labelled judge evidence existed: rebuild it
+                    # (retrieval reuses the saved entity/rerank decisions, so this is nearly free)
+                    res["_judge_evidence"] = judge_evidence(retrieve(svc, question, use_graph=use_graph),
+                                                            res.get("citations") or [])
+                return res
         r = retrieve(svc, question, use_graph=use_graph)
         out = asdict(answer_question(svc, question, use_graph=use_graph, retrieval=r))
         out["_evidence_text"] = evidence_text(r)
+        out["_judge_evidence"] = judge_evidence(r, out.get("citations") or [])
         if key:
             from datetime import datetime
             cache.replace_one({"_id": key}, {"_id": key, "result": out, "created_at": datetime.now(UTC)}, upsert=True)
