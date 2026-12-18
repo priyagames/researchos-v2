@@ -131,7 +131,7 @@ def test_gemini_embedder_waits_out_rate_limits_then_gives_a_clear_error():
         raise _quota_error(None)
     fake.embed_content = always
     e = GeminiEmbedder("", "gemini-embedding-2", 768, client=fake, max_wait_s=30, sleep=lambda s: None)
-    with pytest.raises(RuntimeError, match="enable billing"):
+    with pytest.raises(RuntimeError, match="(?i)enable billing"):
         e.embed(["a"])
 
 
