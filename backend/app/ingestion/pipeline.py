@@ -277,9 +277,12 @@ class Ingestor:
         chunks = list(db[mongo.CHUNKS].find({"pmid": pmid}, {"embedding": 0}).sort("order", 1))
         g = extract_article(self.svc.llm, pmid, article.get("title", ""), chunks, article.get("study_types", []),
                             max_windows=self.s.extract_max_windows, parallel=self.s.extract_parallel)
+        from ..graph.concepts import expand_abbreviations, paper_abbreviations
+        expanded = expand_abbreviations(g, paper_abbreviations(chunks), pmid)
         self.svc.normalizer.normalize_all(g.entities)
         out = write_article(self.svc.graph_write, g, article, chunks, extracted_by=f"{'gemini' if self.s.llm_provider == 'gemini' else 'claude'}:{self.svc.llm.extraction_model}",
-                            write_many=self.svc.graph_write_many)
+                            write_many=self.svc.graph_write_many, read=self.svc.graph_read)
+        out["abbreviations_expanded"] = expanded
         out["relabelled_chunks"] = self.apply_study_types(pmid, g, article)
         out["dropped"] = g.dropped
         db[mongo.ARTICLES].update_one({"_id": pmid}, {"$set": {"ingest_status": "graphed", "graph_stats": out,

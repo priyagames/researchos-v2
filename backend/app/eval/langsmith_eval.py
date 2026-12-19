@@ -19,6 +19,8 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+from .run_eval import JUDGE_EVIDENCE_CHARS
+
 log = logging.getLogger(__name__)
 
 JUDGE_SYSTEM = (
@@ -78,7 +80,8 @@ def _judge(llm, model: str | None, kind: str, question: str, answer: str, eviden
     if not answer.strip():
         return None
     if kind == "groundedness":
-        user = (f"Evidence the assistant was given:\n{evidence[:60000]}\n\nAnswer:\n{answer[:20000]}\n\n"
+        user = (f"Evidence the assistant was given (labelled like its citations; cited passages first):\n"
+                f"{evidence[:JUDGE_EVIDENCE_CHARS]}\n\nAnswer:\n{answer[:20000]}\n\n"
                 "Score the share of factual claims in the answer that the evidence supports.")
         schema = GROUNDED_SCHEMA
     else:
@@ -131,14 +134,14 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
         raw = seen.get(out.get("question", ""), {})
         res = [r for r in (
             _judge(llm, judge_model, "groundedness", out.get("question", ""), out.get("answer", ""),
-                   raw.get("_evidence_text", "")),
+                   raw.get("_judge_evidence") or raw.get("_evidence_text", "")),
             _judge(llm, judge_model, "answer_relevance", out.get("question", ""), out.get("answer", ""), ""),
         ) if r]
         q = by_id.get(out.get("q_id"), {})
         if q.get("pack"):  # knowledge-pack rubric: six dimensions 0-2, hard fails, required key points, pass
             from .knowledge_pack import rubric_judge
             res += rubric_judge(llm, judge_model, q, out.get("answer", ""), raw.get("citations") or [],
-                                raw.get("_evidence_text", ""))
+                                raw.get("_judge_evidence") or raw.get("_evidence_text", ""))
         return {"results": res}
 
     evaluators: list[Any] = [metrics]

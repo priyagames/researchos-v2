@@ -126,6 +126,38 @@ def summary_coverage_of(summary: str, rows: list[dict]) -> tuple[list[int], floa
     return uncovered, round(1 - len(uncovered) / len(rows), 3)
 
 
+def fact_source_passages(svc, facts: list[dict], chunks: list[dict], limit: int) -> list[dict]:
+    """For graph facts from articles with NO passage in the evidence, add the passage each fact was extracted from
+    (up to `limit`), so a claim citing that article rests on its real text, not on a one-line fact. They are
+    appended last (lowest rank), so the prompt-size guard drops them first if it ever has to."""
+    if limit <= 0 or not facts:
+        return []
+    have_pmids = {c["pmid"] for c in chunks}
+    have_ids = {c["chunk_id"] for c in chunks}
+    want = list(dict.fromkeys(f["chunk_id"] for f in facts
+                              if f.get("chunk_id") and str(f.get("pmid")) not in have_pmids
+                              and f["chunk_id"] not in have_ids))[:limit]
+    if not want:
+        return []
+    from ..db import mongo
+    found = {c["chunk_id"]: c for c in svc.db[mongo.CHUNKS].find({"chunk_id": {"$in": want}}, {"embedding": 0})}
+    arts = {a["_id"]: a for a in svc.db[mongo.ARTICLES].find(
+        {"_id": {"$in": list({c["pmid"] for c in found.values()})}},
+        {"title": 1, "year": 1, "journal": 1, "full_text_available": 1, "study_types": 1})}
+    out = []
+    for cid in want:
+        c = found.get(cid)
+        if c is None:
+            continue
+        a = arts.get(c["pmid"], {})
+        c = dict(c)
+        c.update(article_title=a.get("title"), article_year=a.get("year"), journal=a.get("journal"),
+                 article_full_text=a.get("full_text_available", True), article_study_types=a.get("study_types", []),
+                 from_graph_fact=True)
+        out.append(c)
+    return out
+
+
 def fact_pseudo_chunks(facts: list[dict]) -> list[dict]:
     """Graph facts as citable evidence: each fact names the chunk it was extracted from (pmid:section:index)."""
     out = []
@@ -291,6 +323,8 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
                 r.timings["plan"] = round(time.time() - t_plan, 2)
         facts = (r.graph.get("facts") or [])[:MAX_FACTS_IN_CONTEXT]
         _mark_fact_full_text(svc, facts)
+        if r.chunks and not r.off_topic:
+            r.chunks = r.chunks + fact_source_passages(svc, facts, r.chunks, svc.settings.graph_fact_passages)
         if r.off_topic:  # not a biomedical question: say so plainly instead of answering from whatever matched
             from ..retrieval.scope import MESSAGE
             text, conflicts, gaps, insufficient, invalid, total, cites = (MESSAGE, [], [], True, [], 0, [])

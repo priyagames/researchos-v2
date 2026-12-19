@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 
 COUNT = """
 MATCH (n) WHERE any(l IN labels(n) WHERE l IN $labels) AND NOT (n)--()
-RETURN labels(n)[0] AS label, count(*) AS n
+RETURN coalesce(n.entity_type, labels(n)[0]) AS label, count(*) AS n
 """
 
 DELETE = """
