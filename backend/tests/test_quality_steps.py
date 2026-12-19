@@ -161,3 +161,11 @@ def test_second_look_keeps_a_claim_supported_elsewhere_in_the_article():
     text, _, _, rep = quality.verify_citations(v, "- Empagliflozin reduced fibrosis by 40% [PMID:5 §Results].",
                                                "", [], chunks, [])
     assert "reduced fibrosis" in text and rep["removed"] == 0 and rep["rechecked"] == 1 and len(v.prompts) == 2
+
+
+def test_check_sends_a_shared_passage_once():
+    v = Verifier()
+    answer = "\n".join(f"- Empagliflozin finding {i} in TAC mice [PMID:1 §Results]." for i in range(5))
+    quality.verify_citations(v, answer, "", [], CHUNKS, [], batch=12)
+    assert len(v.prompts) == 1 and v.prompts[0].count("collagen deposition in TAC mice") == 1
+    assert v.prompts[0].count("CITED: P1") == 5
