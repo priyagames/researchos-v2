@@ -131,6 +131,7 @@ NEO4J_CONSTRAINTS = [
     "CREATE CONSTRAINT study_id IF NOT EXISTS FOR (n:Study) REQUIRE n.study_id IS UNIQUE",
     *[f"CREATE CONSTRAINT {lbl.lower()}_id IF NOT EXISTS FOR (n:{lbl}) REQUIRE n.id IS UNIQUE" for lbl in ENTITY_LABELS],
     *[f"CREATE INDEX {lbl.lower()}_name IF NOT EXISTS FOR (n:{lbl}) ON (n.name)" for lbl in ENTITY_LABELS],
+    "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE n.id IS UNIQUE",
     "CREATE INDEX study_type IF NOT EXISTS FOR (n:Study) ON (n.type)",
     "CREATE FULLTEXT INDEX entity_names IF NOT EXISTS FOR (n:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway) "
     "ON EACH [n.name, n.synonyms_text]",

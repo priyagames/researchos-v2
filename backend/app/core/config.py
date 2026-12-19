@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     # hard ceiling on the answer call's REAL input tokens: Haiku 5.5 bills a prompt over 100K tokens at 5x the input
     # price. Only when a prompt would exceed this are the lowest-ranked extra passages dropped (full articles never)
     answer_prompt_token_limit: int = 95000
+    # graph facts from articles with no passage in the evidence bring the passage they came from (0 = off)
+    graph_fact_passages: int = 8
     answer_max_tokens: int = 16000
     # Gemini only (Claude's API no longer takes temperature): deciding calls run at 0, the answer at this value
     answer_temperature: float = 0.2

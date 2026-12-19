@@ -121,6 +121,7 @@ class EntityX:
     synonyms: list[str] = field(default_factory=list)
     id: str | None = None
     xrefs: dict[str, str] = field(default_factory=dict)
+    merged: list[str] = field(default_factory=list)  # audit: names folded into this entity and why
 
 
 @dataclass
