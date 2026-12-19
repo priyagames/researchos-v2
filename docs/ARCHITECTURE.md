@@ -67,10 +67,10 @@ flowchart LR
 (:Article {pmid, title, year, journal, full_text_available})
 (:Study {study_id, pmid, type, design, species, n, population})
 (:Chunk {chunk_id, pmid, section})            pointer only; text stays in MongoDB
-(:Entity:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway {id: "ENT:<normalised name>", name, synonyms,
+(:Entity:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway|Procedure {id: "ENT:<normalised name>", name, synonyms,
    entity_type, entity_types, ontology_id, mesh_id|rxnorm|hgnc})
    One node per name: a name extracted as different types in different papers (BMP10 as Gene and as Biomarker)
-   is one node, labelled with the highest-priority type (Gene > Drug > Pathway > Condition > Biomarker > Outcome
+   is one node, labelled with the highest-priority type (Gene > Procedure > Drug > Pathway > Condition > Biomarker > Outcome
    > Population); every type seen is kept in entity_types. Names with the same meaning also become one node, by
    exact rules only (graph/concepts.py): the same RxNorm/HGNC id, the same MeSH id when the MeSH heading IS the
    name (so HFrEF and HFpEF, both "Heart Failure" in MeSH, stay apart), or an abbreviation the paper itself
@@ -78,7 +78,7 @@ flowchart LR
    Graphs written before this change are merged with `python3 -m app.graph.merge_entities --apply`.
 
 (Article)-[:REPORTS]->(Study)-[:SUPPORTED_BY]->(Chunk)
-(Study)-[:TESTS]->(Drug)   (Study)-[:STUDIES]->(Condition)   (Study)-[:IN]->(Population)
+(Study)-[:TESTS]->(Drug|Procedure)   (Study)-[:STUDIES]->(Condition)   (Study)-[:IN]->(Population)
 (Study)-[:MEASURES]->(Outcome|Biomarker)
 (Drug|Gene|Pathway)-[:AFFECTS {direction, effect_size, p_value, study_id}]->(Outcome|Biomarker|Condition)
 (Gene|Biomarker)-[:ASSOCIATED_WITH {direction, study_id}]->(Condition|Outcome)

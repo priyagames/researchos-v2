@@ -23,15 +23,15 @@ from ..core.tracing import span
 
 log = logging.getLogger(__name__)
 
-ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway")
+ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway", "Procedure")
 STUDY_TYPES = ("human", "animal", "ex_vivo", "in_vitro", "review", "other")
 # relation type -> allowed (source labels, target labels); "Study" means a study ref
 REL_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "TESTS": (("Study",), ("Drug",)),
+    "TESTS": (("Study",), ("Drug", "Procedure")),
     "STUDIES": (("Study",), ("Condition",)),
     "IN": (("Study",), ("Population",)),
     "MEASURES": (("Study",), ("Outcome", "Biomarker")),
-    "AFFECTS": (("Drug", "Gene", "Pathway"), ("Outcome", "Biomarker", "Condition")),
+    "AFFECTS": (("Drug", "Procedure", "Gene", "Pathway"), ("Outcome", "Biomarker", "Condition")),
     "ASSOCIATED_WITH": (("Gene", "Biomarker"), ("Condition", "Outcome")),
     "REGULATES": (("Drug", "Gene", "Pathway"), ("Gene", "Pathway", "Biomarker")),
     "PARTICIPATES_IN": (("Gene",), ("Pathway",)),
@@ -47,12 +47,16 @@ studies: each distinct study or experiment that THIS article reports as its own 
   is one study of type review. design: e.g. "randomised controlled trial", "cohort", "GWAS",
   "knockout mouse, TAC model", "iPSC-derived cardiomyocytes". species, n (integer sample size if stated),
   population (short description).
-entities: specific concepts with label Drug | Gene | Condition | Outcome | Biomarker | Population | Pathway.
+entities: specific concepts with label Drug | Gene | Condition | Outcome | Biomarker | Population | Pathway |
+  Procedure. Drug = a drug, compound, hormone or biologic given or studied as an agent. Procedure = an
+  intervention or test that is not a substance: surgery, device or catheter procedure, denervation, exercise
+  training, imaging or a diagnostic/functional test (e.g. "pulmonary artery denervation", "right heart
+  catheterisation", "cardiopulmonary exercise testing"). Biomarker = a measured molecule or physiological value.
   Use the full canonical name in `name` (genes/proteins: official gene symbol, e.g. "BMPR2", "TGFB1") and put
   abbreviations and other names in `synonyms`. No generic words ("patients", "treatment", "levels").
 relations (source -> target), allowed types:
-  TESTS (study ref -> Drug), STUDIES (study ref -> Condition), IN (study ref -> Population),
-  MEASURES (study ref -> Outcome|Biomarker), AFFECTS (Drug|Gene|Pathway -> Outcome|Biomarker|Condition),
+  TESTS (study ref -> Drug|Procedure), STUDIES (study ref -> Condition), IN (study ref -> Population),
+  MEASURES (study ref -> Outcome|Biomarker), AFFECTS (Drug|Procedure|Gene|Pathway -> Outcome|Biomarker|Condition),
   ASSOCIATED_WITH (Gene|Biomarker -> Condition|Outcome), REGULATES (Drug|Gene|Pathway -> Gene|Pathway|Biomarker),
   PARTICIPATES_IN (Gene -> Pathway).
   For entity relations give the study ref that produced the finding, direction (increase/decrease/no_change/
