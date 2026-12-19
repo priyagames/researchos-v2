@@ -11,11 +11,11 @@ Three steps around answer generation, each cheap, each failing open (a broken st
    search (hybrid search + rerank, no graph, no new LLM call) and its best few passages are added to the evidence.
    Retrieval already finds most of what a question needs, so most questions skip this step entirely.
 
-3. Citation check (CITATION_CHECK). After the answer is written, every cited claim - each sentence of the answer,
-   each summary bullet, each evidence-table row - is checked against the exact passages it cites, in parallel
-   batches on the extraction model. A claim its passages do not support is removed (the sentence, bullet or row
-   goes), and the removals are reported, so the answer never shows a citation that does not back its sentence.
-   "Partly supported" claims stay. If the check itself fails, the answer is kept unchanged and marked unchecked.
+3. Citation check (CITATION_CHECK). After the answer is written, every cited sentence of the answer and summary is
+   checked against the cited section's passages that best match it, in parallel batches on the extraction model.
+   A claim judged unsupported gets a second look against the best-matching passages of the whole cited article,
+   and is removed only if that also fails; evidence rows whose citation disappears with it go too. Removals are
+   reported. "Partly supported" claims stay. If the check itself fails, the answer is kept unchanged.
 """
 from __future__ import annotations
 
@@ -103,7 +103,8 @@ def plan_prompt(aspects: list[dict]) -> str:
         return ""
     lines = "\n".join(f"- {a['id']}: {a['aspect']}" for a in aspects)
     return ("\n\nParts of the question a complete answer must cover (cover every one that the evidence supports, "
-            "give each a clear place in the answer, and list any part the evidence does not support in gaps):\n"
+            "give each a clear place in the answer, and list any part the evidence does not support in gaps; "
+            "these ids are for aspect_coverage only - never write them in the answer or summary):\n"
             + lines)
 
 
@@ -180,15 +181,37 @@ def _n(s: str | None) -> str:
     return _N.sub(" ", (s or "").lower()).strip()
 
 
-def _passages_for(cites: list[tuple[str, str]], by_pmid: dict[str, list[dict]], limit_chars: int = 2500) -> list[str]:
+_STOP = set("""the and for with from that this were was are have has had been into than then also which their there
+these those over under between after before during within without among about such more less most both each other
+its not but can may our was in on of to by as at or an a is be it""".split())
+
+
+def _terms(text: str) -> set[str]:
+    return {w for w in _n(text).split() if (len(w) > 2 or w.isdigit()) and w not in _STOP}
+
+
+def _best(claim_terms: set[str], cands: list[dict], k: int) -> list[dict]:
+    """The candidate passages sharing the most words with the claim (a long section is split into many passages;
+    the one stating the claim is rarely the first)."""
+    scored = sorted(cands, key=lambda c: -len(claim_terms & _terms(c.get("text", ""))))
+    return scored[:k]
+
+
+def _passages_for(claim: str, cites: list[tuple[str, str]], by_pmid: dict[str, list[dict]], whole_article: bool = False,
+                  k: int = 2, limit_chars: int = 1800) -> list[str]:
+    """For each citation: the passages of the cited section that best match the claim. whole_article=True searches
+    every passage of the cited article instead (the second look before a claim is removed)."""
+    ct = _terms(claim)
     out = []
     for pmid, sec in cites:
         cands = by_pmid.get(pmid, [])
         ns = _n(sec)
-        hits = [c for c in cands if not ns or ns == _n(c.get("section")) or ns == _n(c.get("section_title"))
-                or ns in _n(c.get("section_title")) or _n(c.get("section")) in ns] or cands
-        text = " … ".join(c.get("text", "") for c in hits[:4])
-        out.append(f"[PMID:{pmid} §{sec}] {text[:limit_chars]}")
+        if not whole_article and ns:
+            in_sec = [c for c in cands if ns == _n(c.get("section")) or ns == _n(c.get("section_title"))
+                      or ns in _n(c.get("section_title")) or (_n(c.get("section")) and _n(c.get("section")) in ns)]
+            cands = in_sec or cands
+        for c in _best(ct, cands, k if not whole_article else k + 1):
+            out.append(f"[PMID:{pmid} §{c.get('section_title') or c.get('section') or sec}] {c.get('text', '')[:limit_chars]}")
     return out
 
 
@@ -244,8 +267,7 @@ def verify_citations(llm, answer: str, summary: str, rows: list[dict], chunks: l
 
     items: list[dict] = []  # {id, kind, claim, cites}
     seen: dict[str, str] = {}
-    for kind, claims in (("answer", answer_claims(answer)), ("summary", answer_claims(summary)),
-                         ("row", [f"{r['finding']} {r['citation']}" for r in rows])):
+    for kind, claims in (("answer", answer_claims(answer)), ("summary", answer_claims(summary))):
         for cl in claims:
             cites = _cites_in(cl)
             if not cites:
@@ -258,32 +280,43 @@ def verify_citations(llm, answer: str, summary: str, rows: list[dict], chunks: l
             seen[sig] = iid
             items.append({"id": iid, "kind": kind, "claim": cl, "cites": cites})
     report: dict[str, Any] = {"status": "ok", "checked": len(seen), "supported": 0, "partial": 0, "removed": 0,
-                              "removed_claims": [], "partial_claims": []}
+                              "rechecked": 0, "removed_claims": [], "partial_claims": []}
     if not seen:
         return answer, summary, rows, report
 
     unique = [it for it in items if not it.get("dup")]
-    batches = [unique[i:i + batch] for i in range(0, len(unique), batch)]
 
-    def run(b: list[dict]) -> list[dict]:
+    def run(b: list[dict], whole: bool) -> list[dict]:
         parts = []
         for it in b:
             claim = _CITE_GROUP.sub("", it["claim"]).strip()
-            parts.append(f"### {it['id']}\nCLAIM: {claim}\nCITED PASSAGES:\n" + "\n".join(_passages_for(it["cites"], by_pmid)))
+            parts.append(f"### {it['id']}\nCLAIM: {claim}\nCITED PASSAGES:\n"
+                         + "\n".join(_passages_for(claim, it["cites"], by_pmid, whole_article=whole)))
         out = llm.structured(VERIFY_SYSTEM, "\n\n".join(parts), tool_name="verify_claims", schema=VERIFY_SCHEMA,
                              max_tokens=150 + 80 * len(b), model=getattr(llm, "extraction_model", None))
         return (out or {}).get("verdicts") or []
 
-    verdicts: dict[str, dict] = {}
-    try:
-        with span("citation_check", claims=len(unique), batches=len(batches)), \
-                ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches))),
-                                   thread_name_prefix="verify") as ex:
-            futs = [ex.submit(contextvars.copy_context().run, run, b) for b in batches]
+    def check(todo: list[dict], whole: bool) -> dict[str, dict]:
+        got: dict[str, dict] = {}
+        batches = [todo[i:i + batch] for i in range(0, len(todo), batch)]
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches))), thread_name_prefix="verify") as ex:
+            futs = [ex.submit(contextvars.copy_context().run, run, b, whole) for b in batches]
             for f in futs:
                 for v in f.result():
                     if isinstance(v, dict) and v.get("id"):
-                        verdicts[str(v["id"])] = v
+                        got[str(v["id"])] = v
+        return got
+
+    try:
+        with span("citation_check", claims=len(unique)):
+            verdicts = check(unique, False)
+            # second look before anything is removed: the whole cited article, best-matching passages first
+            doubtful = [it for it in unique if (verdicts.get(it["id"]) or {}).get("support") == "no"]
+            if doubtful:
+                report["rechecked"] = len(doubtful)
+                for i, v in check(doubtful, True).items():
+                    if v.get("support") in ("yes", "partial"):
+                        verdicts[i] = v
     except Exception as exc:
         log.warning("citation check failed, answer kept unchecked: %s", exc)
         report["status"] = "failed"
@@ -306,10 +339,14 @@ def verify_citations(llm, answer: str, summary: str, rows: list[dict], chunks: l
     report["removed"] = len(report["removed_claims"])
     if not bad_ids:
         return answer, summary, rows, report
-    bad = {"answer": [], "summary": [], "row": []}
+    bad: dict[str, list[str]] = {"answer": [], "summary": []}
     for it in items:
         if it["id"] in bad_ids:
             bad[it["kind"]].append(it["claim"])
-    bad_rows = set(bad["row"])
-    rows = [r for r in rows if f"{r['finding']} {r['citation']}" not in bad_rows]
-    return _remove_claims(answer, bad["answer"]), _remove_claims(summary, bad["summary"]), rows, report
+    new_answer, new_summary = _remove_claims(answer, bad["answer"]), _remove_claims(summary, bad["summary"])
+    # evidence rows follow the answer: a row goes when its citation was in the answer and no longer is
+    before = {(p, _n(s)) for p, s in _cites_in(answer + "\n" + summary)}
+    after = {(p, _n(s)) for p, s in _cites_in(new_answer + "\n" + new_summary)}
+    rows = [r for r in rows if not ((cs := _cites_in(r.get("citation", ""))) and
+                                    all((p, _n(sec)) in before and (p, _n(sec)) not in after for p, sec in cs))]
+    return new_answer, new_summary, rows, report

@@ -49,8 +49,9 @@ def test_verify_removes_unsupported_claims_everywhere_and_keeps_the_rest():
     assert "Empagliflozin reduced collagen deposition in TAC mice [PMID:1 §Results]." in text
     assert "PARTIAL dapagliflozin" in text  # partly supported claims stay
     assert "\n- \n" not in text and "## Human" in text  # the emptied bullet is gone, headings stay
-    assert [r["finding"] for r in rows] == ["Empagliflozin reduced collagen"]
-    assert rep["status"] == "ok" and rep["removed"] == 4 and rep["partial"] == 1 and rep["supported"] == 3
+    assert len(rows) == 2  # rows are not checked themselves; PMID:2 §Results is still cited by the partial claim
+    assert rep["status"] == "ok" and rep["removed"] == 3 and rep["partial"] == 1 and rep["supported"] == 2
+    assert rep["rechecked"] == 3  # every removal had a second look at the whole article first
     assert len(v.prompts) >= 3  # batched, in parallel
     assert "TAC mice (n=10)" in "".join(v.prompts)  # each claim is shown the passage it cites
 
@@ -127,3 +128,36 @@ def test_aspect_search_adds_new_ranked_passages_only(svc, fake_hybrid):  # noqa:
     assert added and len(added) <= 2 and all(c["_id"] not in have for c in added)
     assert all(c["aspect_search"] == "A1" and "rerank_score" in c and "article_title" in c for c in added)
     assert quality.aspect_search(svc, [], None, set()) == []
+
+
+def test_rows_go_with_their_citation_and_best_passage_is_shown():
+    chunks = [{"pmid": "7", "section": "introduction", "section_title": "Introduction", "chunk_id": f"7:intro:{i}",
+               "text": f"Unrelated background paragraph number {i} about registries."} for i in range(6)]
+    chunks.append({"pmid": "7", "section": "introduction", "section_title": "Introduction", "chunk_id": "7:intro:9",
+                   "text": "Men with PAH had higher estradiol and lower DHEA-S than matched controls."})
+    v = Verifier()
+    answer = "- Men with PAH had higher estradiol and lower DHEA-S [PMID:7 §Introduction].\n- UNSUPPORTED x [PMID:8 §Results]."
+    rows = [{"finding": "x", "citation": "[PMID:8 §Results]", "pmid": "8"},
+            {"finding": "E2", "citation": "[PMID:7 §Introduction]", "pmid": "7"}]
+    text, _, rows, rep = quality.verify_citations(v, answer, "", rows, chunks, [])
+    assert "DHEA-S than matched controls" in v.prompts[0]  # the matching passage, though it is the 7th of its section
+    assert [r["pmid"] for r in rows] == ["7"] and "UNSUPPORTED" not in text
+
+
+def test_second_look_keeps_a_claim_supported_elsewhere_in_the_article():
+    chunks = [{"pmid": "5", "section": "results", "section_title": "Results", "chunk_id": "5:r:0",
+               "text": "Body weight did not change."},
+              {"pmid": "5", "section": "discussion", "section_title": "Discussion", "chunk_id": "5:d:0",
+               "text": "Empagliflozin reduced myocardial fibrosis by 40 percent."}]
+
+    class Strict(Verifier):
+        def structured(self, system, user, **k):  # "no" unless the supporting sentence is shown
+            import re
+            self.prompts.append(user)
+            ids = re.findall(r"^### (C\d+)\n", user, re.M)
+            ok = "fibrosis by 40 percent" in user
+            return {"verdicts": [{"id": i, "support": "yes" if ok else "no"} for i in ids]}
+    v = Strict()
+    text, _, _, rep = quality.verify_citations(v, "- Empagliflozin reduced fibrosis by 40% [PMID:5 §Results].",
+                                               "", [], chunks, [])
+    assert "reduced fibrosis" in text and rep["removed"] == 0 and rep["rechecked"] == 1 and len(v.prompts) == 2

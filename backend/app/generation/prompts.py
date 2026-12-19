@@ -11,7 +11,7 @@ from collections import defaultdict
 GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
                ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
 
-PROMPT_VERSION = "6"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+PROMPT_VERSION = "7"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
 
 SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
 given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
