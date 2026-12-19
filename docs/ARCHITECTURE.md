@@ -71,8 +71,11 @@ flowchart LR
    entity_type, entity_types, ontology_id, mesh_id|rxnorm|hgnc})
    One node per name: a name extracted as different types in different papers (BMP10 as Gene and as Biomarker)
    is one node, labelled with the highest-priority type (Gene > Drug > Pathway > Condition > Biomarker > Outcome
-   > Population); every type seen is kept in entity_types. Graphs written before this change are merged with
-   `python3 -m app.graph.merge_entities --apply`.
+   > Population); every type seen is kept in entity_types. Names with the same meaning also become one node, by
+   exact rules only (graph/concepts.py): the same RxNorm/HGNC id, the same MeSH id when the MeSH heading IS the
+   name (so HFrEF and HFpEF, both "Heart Failure" in MeSH, stay apart), or an abbreviation the paper itself
+   defines (never for genes). Each node keeps `keys`, `merge_ids` and a `merged_from` audit line per name folded in.
+   Graphs written before this change are merged with `python3 -m app.graph.merge_entities --apply`.
 
 (Article)-[:REPORTS]->(Study)-[:SUPPORTED_BY]->(Chunk)
 (Study)-[:TESTS]->(Drug)   (Study)-[:STUDIES]->(Condition)   (Study)-[:IN]->(Population)
