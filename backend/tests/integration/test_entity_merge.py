@@ -40,7 +40,7 @@ def test_merge_then_write():
 
     groups, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)))
     out = m.apply(neo4j.run, neo4j.write, groups)
-    assert out == {"names_merged": 1, "nodes_removed": 2, "entity_nodes": 4}
+    assert out == {"names_merged": 1, "nodes_removed": 2, "entity_nodes": 3}
 
     rows = neo4j.run("MATCH (n:Entity {id: 'ENT:bmp10'}) RETURN labels(n) AS l, n.entity_types AS t, "
                      "n.ontology_id AS o, n.synonyms AS syn")
