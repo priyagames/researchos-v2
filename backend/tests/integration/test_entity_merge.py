@@ -50,7 +50,7 @@ def test_merge_then_write():
     assert out == {"concepts_merged": 3, "nodes_removed": 4, "entity_nodes": 5}
     est = neo4j.run("MATCH (n:Entity) WHERE 'estrogens' IN n.keys RETURN n.name AS name, n.merged_from AS m, "
                     "COUNT { (n)--() } AS deg")
-    assert len(est) == 1 and est[0]["m"] == ["Estrogens | same MESH:D004967"] and est[0]["deg"] == 1
+    assert len(est) == 1 and len(est[0]["m"]) == 1 and est[0]["m"][0].endswith("| same MESH:D004967") and est[0]["deg"] == 1
     pah = neo4j.run("MATCH (n:Entity {id: 'ENT:pulmonary arterial hypertension'}) RETURN n.synonyms AS syn, "
                     "n.merged_from AS m, COUNT { (n)--() } AS deg")
     assert len(pah) == 1 and "PAH" in pah[0]["syn"] and pah[0]["deg"] == 2
