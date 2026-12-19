@@ -157,8 +157,10 @@ _ONE = re.compile(r"PMID:\s*([A-Za-z0-9]+)\s*(?:§\s*([^;\],]+))?")
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*])")  # a citation after the full stop stays with its sentence
 _N = re.compile(r"[^a-z0-9]+")
 
-VERIFY_SYSTEM = """You check citations in a biomedical answer. For each claim you get the passages it cites.
-Judge ONLY whether those passages support the claim as written:
+VERIFY_SYSTEM = """You check citations in a biomedical answer. You get a numbered list of PASSAGES, then the claims;
+under each claim, CITED gives the ids of the passages that claim cites. Judge each claim ONLY against the passages
+its CITED line names (other passages in the list belong to other claims), and only whether they support the claim
+as written:
 - yes: the passages state it (paraphrase, rounding and summarising are fine);
 - partial: the passages support the gist but the claim adds a detail, number, species, direction or strength that
   they do not state;
@@ -198,9 +200,10 @@ def _best(claim_terms: set[str], cands: list[dict], k: int) -> list[dict]:
 
 
 def _passages_for(claim: str, cites: list[tuple[str, str]], by_pmid: dict[str, list[dict]], whole_article: bool = False,
-                  k: int = 2, limit_chars: int = 1800) -> list[str]:
-    """For each citation: the passages of the cited section that best match the claim. whole_article=True searches
-    every passage of the cited article instead (the second look before a claim is removed)."""
+                  k: int = 2, limit_chars: int = 1800) -> list[tuple[str, str]]:
+    """For each citation: the passages of the cited section that best match the claim, as (key, text). The key
+    lets a batch show a passage once however many claims cite it. whole_article=True searches every passage of the
+    cited article instead (the second look before a claim is removed)."""
     ct = _terms(claim)
     out = []
     for pmid, sec in cites:
@@ -211,8 +214,27 @@ def _passages_for(claim: str, cites: list[tuple[str, str]], by_pmid: dict[str, l
                       or ns in _n(c.get("section_title")) or (_n(c.get("section")) and _n(c.get("section")) in ns)]
             cands = in_sec or cands
         for c in _best(ct, cands, k if not whole_article else k + 1):
-            out.append(f"[PMID:{pmid} §{c.get('section_title') or c.get('section') or sec}] {c.get('text', '')[:limit_chars]}")
+            text = f"[PMID:{pmid} §{c.get('section_title') or c.get('section') or sec}] {c.get('text', '')[:limit_chars]}"
+            out.append((str(c.get("chunk_id") or c.get("_id") or text), text))
     return out
+
+
+def verify_prompt(b: list[dict], by_pmid: dict[str, list[dict]], whole: bool) -> str:
+    """One check call: every passage the batch cites, once, then the claims naming their passages by id."""
+    pid: dict[str, str] = {}
+    passages: list[str] = []
+    claims: list[str] = []
+    for it in b:
+        claim = _CITE_GROUP.sub("", it["claim"]).strip()
+        ids = []
+        for key, text in _passages_for(claim, it["cites"], by_pmid, whole_article=whole):
+            if key not in pid:
+                pid[key] = f"P{len(pid) + 1}"
+                passages.append(f"[{pid[key]}] {text}")
+            if pid[key] not in ids:
+                ids.append(pid[key])
+        claims.append(f"### {it['id']}\nCLAIM: {claim}\nCITED: {', '.join(ids) or 'none'}")
+    return "PASSAGES:\n" + "\n".join(passages) + "\n\nCLAIMS:\n\n" + "\n\n".join(claims)
 
 
 def _cites_in(s: str) -> list[tuple[str, str]]:
@@ -287,17 +309,14 @@ def verify_citations(llm, answer: str, summary: str, rows: list[dict], chunks: l
     unique = [it for it in items if not it.get("dup")]
 
     def run(b: list[dict], whole: bool) -> list[dict]:
-        parts = []
-        for it in b:
-            claim = _CITE_GROUP.sub("", it["claim"]).strip()
-            parts.append(f"### {it['id']}\nCLAIM: {claim}\nCITED PASSAGES:\n"
-                         + "\n".join(_passages_for(claim, it["cites"], by_pmid, whole_article=whole)))
-        out = llm.structured(VERIFY_SYSTEM, "\n\n".join(parts), tool_name="verify_claims", schema=VERIFY_SCHEMA,
+        out = llm.structured(VERIFY_SYSTEM, verify_prompt(b, by_pmid, whole), tool_name="verify_claims", schema=VERIFY_SCHEMA,
                              max_tokens=150 + 80 * len(b), model=getattr(llm, "extraction_model", None))
         return (out or {}).get("verdicts") or []
 
     def check(todo: list[dict], whole: bool) -> dict[str, dict]:
         got: dict[str, dict] = {}
+        # claims citing the same articles go in the same batch, so their shared passages are sent once
+        todo = sorted(todo, key=lambda it: [f"{p}:{_n(sec)}" for p, sec in it["cites"]])
         batches = [todo[i:i + batch] for i in range(0, len(todo), batch)]
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches))), thread_name_prefix="verify") as ex:
             futs = [ex.submit(contextvars.copy_context().run, run, b, whole) for b in batches]
