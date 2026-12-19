@@ -65,7 +65,8 @@ def test_merge_then_write():
     rels = neo4j.run("MATCH (n:Entity {id: 'ENT:bmp10'})-[r]-(o) RETURN type(r) AS t, r.chunk_id AS c, "
                      "coalesce(o.name, o.study_id) AS o ORDER BY c")
     assert [(r["t"], r["c"]) for r in rels] == [("TESTS", "1:results:0"), ("REGULATES", "1:results:1"),
-                                                ("REGULATES", "2:results:0"), ("ASSOCIATED_WITH", "2:results:1")]
+                                                ("REGULATES", "2:results:0"), ("ASSOCIATED_WITH", "2:results:1"),
+                                                ("ASSOCIATED_WITH", "5:results:1")]
     assert neo4j.run("MATCH (n)-[r]->(n) RETURN count(r) AS c")[0]["c"] == 0
     # second run: nothing left to merge
     groups2, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)), defs)
