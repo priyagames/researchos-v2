@@ -18,6 +18,12 @@ CREATE (b:Biomarker {id: 'LOCAL:biomarker:bmp10', name: 'BMP10'})
 CREATE (d:Drug {id: 'MESH:C1', name: 'BMP10'})
 CREATE (p:Pathway {id: 'MESH:P1', name: 'SMAD signalling'})
 CREATE (c:Condition {id: 'MESH:D2', name: 'PAH'})
+CREATE (e1:Drug {id: 'MESH:D004967', name: 'Estrogen', mesh_id: 'D004967', mesh_label: 'Estrogens'})
+CREATE (e2:Drug {id: 'MESH:D004967b', name: 'Estrogens', mesh_id: 'D004967', mesh_label: 'Estrogens'})
+CREATE (ab:Condition {id: 'LOCAL:condition:pah', name: 'PAH'})
+CREATE (lf:Condition {id: 'MESH:D000081029', name: 'Pulmonary arterial hypertension'})
+CREATE (e2)-[:AFFECTS {pmid: '5', chunk_id: '5:results:0'}]->(lf)
+CREATE (g)-[:ASSOCIATED_WITH {pmid: '5', chunk_id: '5:results:1'}]->(ab)
 CREATE (s:Study {study_id: '1:s1', pmid: '1', type: 'animal'})
 CREATE (s)-[:TESTS {pmid: '1', chunk_id: '1:results:0', study_id: '1:s1'}]->(d)
 CREATE (g)-[:REGULATES {pmid: '1', chunk_id: '1:results:1', direction: 'increase'}]->(p)
@@ -38,9 +44,17 @@ def test_merge_then_write():
     bootstrap.bootstrap_neo4j()
     neo4j.write(OLD_GRAPH)
 
-    groups, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)))
+    defs = {"5": {"PAH": "pulmonary arterial hypertension"}}
+    groups, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)), defs)
     out = m.apply(neo4j.run, neo4j.write, groups)
-    assert out == {"names_merged": 1, "nodes_removed": 2, "entity_nodes": 3}
+    assert out == {"concepts_merged": 3, "nodes_removed": 4, "entity_nodes": 5}
+    est = neo4j.run("MATCH (n:Entity) WHERE 'estrogens' IN n.keys RETURN n.name AS name, n.merged_from AS m, "
+                    "COUNT { (n)--() } AS deg")
+    assert len(est) == 1 and est[0]["m"] == ["Estrogens | same MESH:D004967"] and est[0]["deg"] == 1
+    pah = neo4j.run("MATCH (n:Entity {id: 'ENT:pulmonary arterial hypertension'}) RETURN n.synonyms AS syn, "
+                    "n.merged_from AS m, COUNT { (n)--() } AS deg")
+    assert len(pah) == 1 and "PAH" in pah[0]["syn"] and pah[0]["deg"] == 2
+    assert pah[0]["m"] == ["PAH | abbreviation defined in PMID 5"]
 
     rows = neo4j.run("MATCH (n:Entity {id: 'ENT:bmp10'}) RETURN labels(n) AS l, n.entity_types AS t, "
                      "n.ontology_id AS o, n.synonyms AS syn")
@@ -54,7 +68,7 @@ def test_merge_then_write():
                                                 ("REGULATES", "2:results:0"), ("ASSOCIATED_WITH", "2:results:1")]
     assert neo4j.run("MATCH (n)-[r]->(n) RETURN count(r) AS c")[0]["c"] == 0
     # second run: nothing left to merge
-    groups2, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)))
+    groups2, _ = m.plan(neo4j.run(m.READ_ENTITIES, labels=list(ENTITY_LABELS)), defs)
     assert not [g for g in groups2 if g["olds"]]
 
     # new writes: BMP10 as Biomarker keeps the Gene label; Serotonin moves Biomarker -> Drug
@@ -65,7 +79,7 @@ def test_merge_then_write():
                          relations=[RelationX("REGULATES", "Serotonin", "SMAD signalling", label, "Pathway",
                                               f"{pmid}:results:0", "q")])
         write_article(neo4j.write, g, {"title": "t"}, [{"chunk_id": f"{pmid}:results:0", "section": "results"}],
-                      "x", write_many=neo4j.write_many)
+                      "x", write_many=neo4j.write_many, read=neo4j.run)
     sero = neo4j.run("MATCH (n {name: 'Serotonin'}) RETURN labels(n) AS l, n.entity_type AS t, n.entity_types AS ts")
     assert len(sero) == 1 and sorted(sero[0]["l"]) == ["Drug", "Entity"] and sero[0]["ts"] == ["Biomarker", "Drug"]
     bmp = neo4j.run("MATCH (n {name: 'BMP10'}) RETURN labels(n) AS l")
@@ -73,3 +87,11 @@ def test_merge_then_write():
     hood = neo4j.run(NEIGHBOURHOOD, id="ENT:serotonin", limit=10)
     assert hood[0]["label"] == "Drug" and {e["other_label"] for e in hood[0]["edges"]} == {"Pathway"}
     assert neo4j.run("MATCH (n:Pathway {name: 'SMAD signalling'}) RETURN count(n) AS c")[0]["c"] == 1
+
+    # a new paper's "Estrogens" joins the existing node through the shared MeSH id
+    g = ArticleGraph("6", entities=[EntityX("Estrogens", "Drug", xrefs={"mesh_id": "D004967", "mesh_label": "Estrogens"}),
+                                    EntityX("SMAD signalling", "Pathway")],
+                     relations=[RelationX("REGULATES", "Estrogens", "SMAD signalling", "Drug", "Pathway", "6:results:0", "q")])
+    write_article(neo4j.write, g, {"title": "t"}, [{"chunk_id": "6:results:0", "section": "results"}], "x",
+                  write_many=neo4j.write_many, read=neo4j.run)
+    assert neo4j.run("MATCH (n:Entity) WHERE n.name STARTS WITH 'Estrogen' RETURN count(n) AS c")[0]["c"] == 1

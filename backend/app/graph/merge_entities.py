@@ -1,15 +1,18 @@
-"""Merge entity nodes that share a name into one node (one-off migration for graphs written before the change).
+"""Merge entity nodes that are the same concept into one node (migration for graphs written before the change).
 
 Before, an entity's node was keyed by its type, so a name extracted as Gene in one paper and as Biomarker in
 another became two nodes (BMP10 x3, Serotonin x3, ...). Now every entity is one node keyed by its normalised name
 (`id = "ENT:<name>"`, shared label `Entity`), typed by the highest-priority type seen (queries.ENTITY_PRIORITY).
 
 This script brings an existing graph to that shape without re-extracting anything (no LLM cost):
-  1. groups entity nodes by normalised name,
+  1. groups entity nodes into concepts: same normalised name, same exact ontology id (RxNorm, HGNC, or a MeSH
+     heading that IS the name), or an abbreviation every paper using it defines the same way (never for genes);
+     see graph/concepts.py,
   2. moves every relationship of the duplicates onto one surviving node (provenance kept; exact duplicates
      with the same type, pmid and chunk_id are merged; edges between two duplicates of the same name are dropped),
   3. deletes the duplicates,
-  4. gives every entity node its new id, the Entity label, entity_type/entity_types, merged synonyms and ontology ids,
+  4. gives every entity node its new id, the Entity label, entity_type/entity_types, merged synonyms and ontology
+     ids, and a `merged_from` audit line for each name folded in ("Estrogens | same MESH:D004967"),
   5. adds the Entity id constraint.
 
 It only connects to the Neo4j instance in your .env, and the new-instance guard refuses the old researchoscv one.
@@ -23,6 +26,7 @@ from __future__ import annotations
 import argparse
 import re
 
+from .concepts import UnionFind, merge_ids, paper_abbreviations
 from .extractor import norm
 from .queries import ENTITY_ID_PREFIX, ENTITY_LABELS, ENTITY_PRIORITY
 from .writer import _SET_TYPE_LABEL, LABEL_LIST
@@ -30,7 +34,8 @@ from .writer import _SET_TYPE_LABEL, LABEL_LIST
 READ_ENTITIES = """
 MATCH (n) WHERE any(l IN labels(n) WHERE l IN $labels)
 RETURN elementId(n) AS eid, [l IN labels(n) WHERE l IN $labels] AS labels, n.entity_types AS types,
-       properties(n) AS props, COUNT { (n)--() } AS degree
+       properties(n) AS props, COUNT { (n)--() } AS degree,
+       COLLECT { MATCH (n)-[r]-() WHERE r.pmid IS NOT NULL RETURN DISTINCT r.pmid } AS pmids
 """
 
 REL_TYPES = "MATCH (o)-[r]-() WHERE elementId(o) IN $olds RETURN DISTINCT type(r) AS t"
@@ -68,7 +73,10 @@ FINALISE = f"""
 UNWIND $rows AS e
 MATCH (n) WHERE elementId(n) = e.eid
 SET n:Entity, n.id = e.id, n.name = e.name, n.entity_types = e.types, n.entity_type = e.etype,
-    n.ontology_id = e.ontology_id, n.synonyms = e.synonyms, n.synonyms_text = e.synonyms_text
+    n.ontology_id = e.ontology_id, n.synonyms = e.synonyms, n.synonyms_text = e.synonyms_text,
+    n.keys = e.keys, n.merge_ids = e.merge_ids,
+    n.merged_from = reduce(acc = [], x IN coalesce(n.merged_from, []) + e.merged |
+                           CASE WHEN x IN acc THEN acc ELSE acc + x END)[..50]
 SET n += e.xrefs
 REMOVE n:{LABEL_LIST}
 WITH n, e.etype AS etype
@@ -79,35 +87,70 @@ CONSTRAINT = "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE n
 XREF_KEYS = ("hgnc", "rxnorm", "mesh_id", "mesh_label", "symbol")
 
 
-def plan(nodes: list[dict]) -> tuple[list[dict], int]:
-    """Group nodes by normalised name. Returns one entry per name and the count of nodes with no usable name."""
+def plan(nodes: list[dict], defs: dict[str, dict[str, str]] | None = None) -> tuple[list[dict], dict]:
+    """Group entity nodes into concepts. Three rules, all exact:
+      name          same normalised name (BMP10 as Gene, Biomarker, Drug)
+      ontology id   same RxNorm / HGNC id, or same MeSH id when the MeSH heading is the name (concepts.merge_ids)
+      abbreviation  the node's name is an abbreviation that every paper defining it expands the same way
+                    (`defs`: {pmid: {short form: long form}}); never for genes
+    Returns the groups and a report: {"no_name": n, "abbreviation_conflicts": [...]}."""
+    defs = defs or {}
     rank = {lbl: i for i, lbl in enumerate(ENTITY_PRIORITY)}
-    groups: dict[str, list[dict]] = {}
-    skipped = 0
+    report: dict = {"no_name": 0, "abbreviation_conflicts": []}
+    items = []
     for n in nodes:
-        k = norm(n["props"].get("name"))
-        if not k:
-            skipped += 1
+        p = n["props"]
+        name = p.get("name")
+        if not norm(name):
+            report["no_name"] += 1
             continue
-        groups.setdefault(k, []).append(n)
+        types = [t for t in (n.get("types") or []) + n["labels"] if t in rank]
+        it = {"node": n, "name": name, "display": name, "key": norm(name), "abbrev": None, "types": types,
+              "mids": list(dict.fromkeys([*(p.get("merge_ids") or []), *merge_ids(name, p)]))}
+        if "Gene" not in types:
+            longs: dict[str, tuple[str, list[str]]] = {}
+            for pmid in n.get("pmids") or []:
+                for sf, lf in (defs.get(pmid) or {}).items():
+                    if norm(sf) == it["key"] and norm(lf) != it["key"]:
+                        longs.setdefault(norm(lf), (lf, []))[1].append(pmid)
+            if len(longs) == 1:
+                lk, (lf, pmids) = next(iter(longs.items()))
+                it.update(key=lk, display=lf, abbrev=f"{name} | abbreviation defined in PMID {', '.join(sorted(pmids))}")
+            elif len(longs) > 1:
+                report["abbreviation_conflicts"].append({"name": name, "long_forms": sorted(v[0] for v in longs.values())})
+        items.append(it)
+
+    uf = UnionFind()
+    owner: dict[str, int] = {}
+    for i, it in enumerate(items):
+        uf.find(i)
+        for tag in [f"k:{it['key']}", *(f"m:{m}" for m in it["mids"])]:
+            if tag in owner:
+                uf.union(owner[tag], i)
+            else:
+                owner[tag] = i
+    comps: dict[int, list[int]] = {}
+    for i in range(len(items)):
+        comps.setdefault(uf.find(i), []).append(i)
+
     out = []
-    for k, members in sorted(groups.items()):
-        types: list[str] = []
-        for m in members:
-            for t in (m.get("types") or []) + m["labels"]:
-                if t in rank and t not in types:
-                    types.append(t)
-        types.sort(key=lambda t: rank[t])
+    for members in comps.values():
+        its = [items[i] for i in members]
+        types = sorted({t for it in its for t in it["types"]}, key=lambda t: rank[t])
         etype = types[0]
-        # survivor: a node already of the winning type, then the best connected
-        members = sorted(members, key=lambda m: (etype not in m["labels"], -m["degree"]))
-        survivor = members[0]
+        # survivor: of the winning type, not an abbreviation, best connected
+        its.sort(key=lambda it: (etype not in it["node"]["labels"], it["abbrev"] is not None, -it["node"]["degree"],
+                                 it["name"]))
+        sv = its[0]
+        all_mids = list(dict.fromkeys(m for it in its for m in it["mids"]))
         syn: list[str] = []
         xrefs: dict[str, str] = {}
         ontos: list[tuple[bool, str]] = []
-        for m in members:
-            p = m["props"]
-            for v in [p.get("name"), *(p.get("synonyms") or [])]:
+        merged: list[str] = []
+        layers: set[str] = set()
+        for it in its:
+            p = it["node"]["props"]
+            for v in [it["display"], it["name"], *(p.get("synonyms") or [])]:
                 if v and v not in syn:
                     syn.append(v)
             for key in XREF_KEYS:
@@ -115,20 +158,44 @@ def plan(nodes: list[dict]) -> tuple[list[dict], int]:
                     xrefs.setdefault(key, str(p[key]))
             old = p.get("ontology_id") or p.get("id")
             if old and not str(old).startswith(("LOCAL:", ENTITY_ID_PREFIX)):
-                ontos.append((etype not in m["labels"], str(old)))
-        onto = sorted(ontos)[0][1] if ontos else None  # the winning type's ontology id first
+                ontos.append((etype not in it["node"]["labels"], str(old)))
+            if it["abbrev"]:
+                merged.append(it["abbrev"])
+                layers.add("abbreviation")
+            if it is sv:
+                continue
+            if it["key"] == sv["key"]:
+                if it["abbrev"] is None:
+                    layers.add("name")
+                    merged.append(f"{it['name']} | same name")
+            else:
+                shared = sorted(set(it["mids"]) & set(m for o in its if o is not it for m in o["mids"]))
+                if shared:
+                    layers.add("ontology id")
+                    merged.append(f"{it['name']} | same {shared[0]}")
+        onto = sorted(ontos)[0][1] if ontos else None
         syn = syn[:30]
-        out.append({"key": k, "eid": survivor["eid"], "olds": [m["eid"] for m in members[1:]],
-                    "names": [m["props"].get("name") for m in members],
-                    "row": {"eid": survivor["eid"], "id": f"{ENTITY_ID_PREFIX}{k}", "name": survivor["props"].get("name"),
+        keys = list(dict.fromkeys(it["key"] for it in its))
+        out.append({"key": sv["key"], "eid": sv["node"]["eid"], "olds": [it["node"]["eid"] for it in its[1:]],
+                    "names": [it["name"] for it in its], "layers": sorted(layers),
+                    "row": {"eid": sv["node"]["eid"], "id": f"{ENTITY_ID_PREFIX}{sv['key']}", "name": sv["display"],
                             "types": types, "etype": etype, "ontology_id": onto, "synonyms": syn,
-                            "synonyms_text": "".join(" " + s for s in syn), "xrefs": xrefs},
-                    "labels": [lbl for m in members for lbl in m["labels"]]})
-    return out, skipped
+                            "synonyms_text": "".join(" " + s for s in syn), "xrefs": xrefs, "keys": keys,
+                            "merge_ids": all_mids, "merged": list(dict.fromkeys(merged))},
+                    "labels": [lbl for it in its for lbl in it["node"]["labels"]]})
+    return out, report
+
+
+def paper_definitions(db, pmids: set[str]) -> dict[str, dict[str, str]]:
+    from ..db import mongo
+    by: dict[str, list[dict]] = {}
+    for c in db[mongo.CHUNKS].find({"pmid": {"$in": sorted(pmids)}}, {"pmid": 1, "text": 1}):
+        by.setdefault(c["pmid"], []).append(c)
+    return {p: paper_abbreviations(cs) for p, cs in by.items()}
 
 
 def apply(read, write, groups: list[dict], batch: int = 200) -> dict:
-    merged = removed = 0
+    merged = removed = 0  # concepts that absorbed other nodes, nodes deleted
     for g in groups:
         if not g["olds"]:
             continue
@@ -146,7 +213,7 @@ def apply(read, write, groups: list[dict], batch: int = 200) -> dict:
     for i in range(0, len(rows), batch):
         write(FINALISE, rows=rows[i:i + batch])
     write(CONSTRAINT)
-    return {"names_merged": merged, "nodes_removed": removed, "entity_nodes": len(rows)}
+    return {"concepts_merged": merged, "nodes_removed": removed, "entity_nodes": len(rows)}
 
 
 def main() -> None:
@@ -158,15 +225,26 @@ def main() -> None:
     s = get_settings()
     s.assert_new_instances()
     nodes = neo4j.run(READ_ENTITIES, labels=list(ENTITY_LABELS))
-    groups, skipped = plan(nodes)
-    dups = [g for g in groups if g["olds"]]
+    from ..db import mongo
+    defs = paper_definitions(mongo.db(), {p for n in nodes for p in (n.get("pmids") or [])})
+    groups, report = plan(nodes, defs)
+    changed = [g for g in groups if g["olds"] or g["layers"]]
     print(f"Neo4j: {s.neo4j_uri.split('@')[-1]}  database: {s.neo4j_database}")
-    print(f"entity nodes: {len(nodes)}  ->  after merge: {len(groups)}  (names with duplicates: {len(dups)},"
-          f" nodes without a usable name left as they are: {skipped})")
-    for g in sorted(dups, key=lambda g: -len(g["olds"]))[:40]:
-        print(f"  {g['row']['name']!r}: {len(g['olds']) + 1} nodes {sorted(set(g['labels']))} -> {g['row']['etype']}")
-    if len(dups) > 40:
-        print(f"  ... and {len(dups) - 40} more")
+    print(f"entity nodes: {len(nodes)}  ->  after merge: {len(groups)}  (concepts changed: {len(changed)},"
+          f" nodes without a usable name left as they are: {report['no_name']})")
+    for layer in ("name", "ontology id", "abbreviation"):
+        gs = [g for g in changed if layer in g["layers"]]
+        print(f"\n{layer}: {len(gs)}")
+        for g in sorted(gs, key=lambda g: (-len(g["olds"]), g["row"]["name"]))[:40]:
+            print(f"  -> {g['row']['name']!r} ({g['row']['etype']})")
+            for line in g["row"]["merged"]:
+                print(f"       {line}")
+        if len(gs) > 40:
+            print(f"  ... and {len(gs) - 40} more")
+    if report["abbreviation_conflicts"]:
+        print("\nabbreviations defined differently by different papers (left as they are):")
+        for c in report["abbreviation_conflicts"]:
+            print(f"  {c['name']}: {c['long_forms']}")
     if not args.apply:
         print("\nDry run: nothing changed. Re-run with --apply to merge.")
         return

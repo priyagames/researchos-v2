@@ -720,8 +720,8 @@ def test_merge_plan_groups_duplicates():
              {"eid": "c", "labels": ["Drug"], "types": None, "degree": 2, "props": {"name": "bmp10", "id": "MESH:C1"}},
              {"eid": "d", "labels": ["Condition"], "types": None, "degree": 1, "props": {"name": "PAH", "id": "MESH:D2"}},
              {"eid": "e", "labels": ["Outcome"], "types": None, "degree": 0, "props": {"name": "--", "id": ""}}]
-    groups, skipped = plan(nodes)
-    assert skipped == 1 and len(groups) == 2
+    groups, report = plan(nodes)
+    assert report["no_name"] == 1 and len(groups) == 2
     bmp = next(g for g in groups if g["key"] == "bmp10")
     assert bmp["eid"] == "b" and sorted(bmp["olds"]) == ["a", "c"]  # survivor already has the winning type
     r = bmp["row"]
@@ -736,3 +736,87 @@ def test_merge_refuses_odd_relationship_types():
     groups = [{"eid": "a", "olds": ["b"], "row": {}}]
     with pytest.raises(ValueError):
         apply(lambda c, **p: [{"t": "X`]-() DETACH DELETE n //"}], lambda c, **p: None, groups)
+
+
+def test_merge_ids_only_exact_headings():
+    from app.graph.concepts import merge_ids
+    assert merge_ids("Estrogen", {"mesh_id": "D004967", "mesh_label": "Estrogens"}) == ["MESH:D004967"]
+    # a broader heading never merges: HFrEF and HFpEF both look up to "Heart Failure"
+    assert merge_ids("Heart failure with reduced ejection fraction", {"mesh_id": "D006333", "mesh_label": "Heart Failure"}) == []
+    assert merge_ids("BMP10", {"hgnc": "HGNC:20869"}) == ["HGNC:20869"]
+    assert merge_ids("empagliflozin", {"rxnorm": "1545653"}) == ["RXNORM:1545653"]
+
+
+def test_find_abbreviations():
+    from app.graph.concepts import find_abbreviations, paper_abbreviations
+    text = ("Patients with pulmonary arterial hypertension (PAH) and heart failure with reduced ejection fraction "
+            "(HFrEF) were enrolled (n = 40). Right ventricular systolic pressure (RVSP) rose (Fig. 2).")
+    got = dict(find_abbreviations(text))
+    assert got["PAH"] == "pulmonary arterial hypertension"
+    assert got["HFrEF"] == "heart failure with reduced ejection fraction"
+    assert got["RVSP"] == "Right ventricular systolic pressure"
+    assert "n = 40" not in got and "Fig. 2" not in got
+    assert paper_abbreviations([{"text": text}])["PAH"] == "pulmonary arterial hypertension"
+
+
+def test_expand_abbreviations_paper_scoped_and_not_genes():
+    from app.graph.concepts import expand_abbreviations
+    from app.graph.extractor import ArticleGraph, EntityX, RelationX
+    g = ArticleGraph("7", entities=[EntityX("PAH", "Condition"), EntityX("BMP10", "Gene"),
+                                    EntityX("pulmonary arterial hypertension", "Condition")],
+                     relations=[RelationX("ASSOCIATED_WITH", "BMP10", "PAH", "Gene", "Condition", "7:r:0", "q")])
+    n = expand_abbreviations(g, {"PAH": "pulmonary arterial hypertension", "BMP10": "bone morphogenetic protein 10"}, "7")
+    assert n == 1 and g.entities[0].name == "pulmonary arterial hypertension" and "PAH" in g.entities[0].synonyms
+    assert g.entities[1].name == "BMP10" and g.relations[0].target == "pulmonary arterial hypertension"
+    assert g.entities[0].merged == ["PAH | abbreviation defined in PMID 7"]
+
+
+def test_entity_rows_merge_by_ontology_id_and_resolve_existing():
+    from app.graph.extractor import EntityX
+    from app.graph.writer import RESOLVE, entity_rows
+    ents = [EntityX("Estrogen", "Drug", xrefs={"mesh_id": "D004967", "mesh_label": "Estrogens"}),
+            EntityX("Estrogens", "Drug", xrefs={"mesh_id": "D004967", "mesh_label": "Estrogens"}),
+            EntityX("HFrEF", "Condition", xrefs={"mesh_id": "D006333", "mesh_label": "Heart Failure"}),
+            EntityX("HFpEF", "Condition", xrefs={"mesh_id": "D006333", "mesh_label": "Heart Failure"})]
+    rows, id_of = entity_rows(ents)
+    assert len(rows) == 3  # estrogen pair merged; HFrEF/HFpEF stay apart
+    est = next(r for r in rows if "estrogen" in r["keys"])
+    assert est["keys"] == ["estrogen", "estrogens"] and est["merge_ids"] == ["MESH:D004967"]
+    assert "Estrogens | same MESH:D004967" in est["merged"]
+    assert id_of[("Drug", "Estrogens")] == id_of[("Drug", "Estrogen")]
+
+    seen = []
+    def read(cypher, rows):
+        seen.append(cypher)
+        return [{"req": r["id"], "ids": ["ENT:oestrogen"]} for r in rows if "MESH:D004967" in r["merge_ids"]]
+    rows2, id_of2 = entity_rows(ents, read)
+    assert seen == [RESOLVE] and id_of2[("Drug", "Estrogen")] == "ENT:oestrogen"
+    assert id_of2[("Condition", "HFrEF")] == "ENT:hfref"
+
+
+def test_merge_plan_layers():
+    from app.graph.merge_entities import plan
+    nodes = [
+        {"eid": "1", "labels": ["Drug"], "types": None, "degree": 3, "pmids": ["9"],
+         "props": {"name": "Estrogen", "id": "MESH:D004967", "mesh_id": "D004967", "mesh_label": "Estrogens"}},
+        {"eid": "2", "labels": ["Drug"], "types": None, "degree": 1, "pmids": ["9"],
+         "props": {"name": "Estrogens", "id": "MESH:D004967", "mesh_id": "D004967", "mesh_label": "Estrogens"}},
+        {"eid": "3", "labels": ["Condition"], "types": None, "degree": 2, "pmids": ["5"],
+         "props": {"name": "PAH", "id": "LOCAL:condition:pah"}},
+        {"eid": "4", "labels": ["Condition"], "types": None, "degree": 5, "pmids": ["6"],
+         "props": {"name": "Pulmonary arterial hypertension", "id": "MESH:D000081029"}},
+        {"eid": "5", "labels": ["Condition"], "types": None, "degree": 1, "pmids": ["5", "8"],
+         "props": {"name": "AS", "id": "LOCAL:condition:as"}},
+        {"eid": "6", "labels": ["Gene"], "types": None, "degree": 1, "pmids": ["5"],
+         "props": {"name": "PAH", "id": "HGNC:8582", "hgnc": "HGNC:8582"}},
+    ]
+    defs = {"5": {"PAH": "pulmonary arterial hypertension", "AS": "aortic stenosis"}, "8": {"AS": "ankylosing spondylitis"}}
+    groups, report = plan(nodes, defs)
+    by = {g["row"]["name"]: g for g in groups}
+    assert by["Estrogen"]["olds"] == ["2"] and by["Estrogen"]["layers"] == ["ontology id"]
+    pah = by["Pulmonary arterial hypertension"]
+    assert pah["olds"] == ["3"] and pah["layers"] == ["abbreviation"] and "PAH" in pah["row"]["synonyms"]
+    assert "PAH | abbreviation defined in PMID 5" in pah["row"]["merged"] and pah["row"]["keys"] == ["pulmonary arterial hypertension"]
+    assert by["PAH"]["olds"] == [] and by["PAH"]["row"]["etype"] == "Gene"  # the gene is never expanded
+    assert by["AS"]["olds"] == [] and report["abbreviation_conflicts"] == [
+        {"name": "AS", "long_forms": ["ankylosing spondylitis", "aortic stenosis"]}]
