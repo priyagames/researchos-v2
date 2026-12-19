@@ -678,3 +678,61 @@ def test_graph_facts_bring_their_source_passage_when_the_article_is_absent(svc):
     assert [c["chunk_id"] for c in out] == ["36017548:results:4"]
     assert out[0]["article_title"] == "2022 ESC/ERS guidelines" and out[0]["from_graph_fact"] and "embedding" not in out[0]
     assert fact_source_passages(svc, facts, chunks, limit=0) == []
+
+
+# ---------- one node per entity name ----------
+
+def test_entity_rows_one_row_per_name():
+    from app.graph.extractor import EntityX
+    from app.graph.writer import entity_rows
+    rows, id_of = entity_rows([EntityX("BMP10", "Biomarker", id="LOCAL:biomarker:bmp10"),
+                               EntityX("BMP10", "Gene", ["bone morphogenetic protein 10"], id="HGNC:20869",
+                                       xrefs={"hgnc": "HGNC:20869"}),
+                               EntityX("Serotonin", "Drug", id="RXNORM:1")])
+    assert len(rows) == 2
+    bmp = next(r for r in rows if r["name"] == "BMP10")
+    assert bmp["id"] == "ENT:bmp10" and bmp["types"] == ["Gene", "Biomarker"] and bmp["top"] == "Gene"
+    assert bmp["ontology_id"] == "HGNC:20869" and "bone morphogenetic protein 10" in bmp["synonyms"]
+    assert id_of[("Biomarker", "BMP10")] == id_of[("Gene", "BMP10")] == "ENT:bmp10"
+
+
+def test_writer_merges_entities_by_name_and_links_by_entity_id():
+    from app.graph.extractor import ArticleGraph, EntityX, RelationX
+    from app.graph.writer import write_article
+    g = ArticleGraph("1", entities=[EntityX("BMP10", "Biomarker", id="LOCAL:biomarker:bmp10"),
+                                    EntityX("BMP10", "Gene", id="HGNC:20869"), EntityX("SMAD", "Pathway", id="M:1")],
+                     relations=[RelationX("REGULATES", "BMP10", "SMAD", "Biomarker", "Pathway", "1:results:0", "q")])
+    calls = []
+    out = write_article(lambda c, **p: calls.append((c, p)), g, {"title": "t"}, [{"chunk_id": "1:results:0", "section": "results"}], "x")
+    merges = [(c, p) for c, p in calls if "MERGE (n:Entity" in c]
+    assert len(merges) == 1 and out["entities"] == 2 and out["relations"] == 1
+    assert "REMOVE n:Drug:Gene" in merges[0][0] and "SET n:Gene)" in merges[0][0]
+    rel = next((c, p) for c, p in calls if "[x:REGULATES" in c)
+    assert "(s:Entity {id: r.src})" in rel[0] and rel[1]["rows"][0]["src"] == "ENT:bmp10"
+
+
+def test_merge_plan_groups_duplicates():
+    from app.graph.merge_entities import plan
+    nodes = [{"eid": "a", "labels": ["Biomarker"], "types": None, "degree": 5,
+              "props": {"name": "BMP10", "id": "LOCAL:biomarker:bmp10"}},
+             {"eid": "b", "labels": ["Gene"], "types": None, "degree": 1,
+              "props": {"name": "BMP10", "id": "HGNC:20869", "hgnc": "HGNC:20869", "synonyms": ["BMP-10"]}},
+             {"eid": "c", "labels": ["Drug"], "types": None, "degree": 2, "props": {"name": "bmp10", "id": "MESH:C1"}},
+             {"eid": "d", "labels": ["Condition"], "types": None, "degree": 1, "props": {"name": "PAH", "id": "MESH:D2"}},
+             {"eid": "e", "labels": ["Outcome"], "types": None, "degree": 0, "props": {"name": "--", "id": ""}}]
+    groups, skipped = plan(nodes)
+    assert skipped == 1 and len(groups) == 2
+    bmp = next(g for g in groups if g["key"] == "bmp10")
+    assert bmp["eid"] == "b" and sorted(bmp["olds"]) == ["a", "c"]  # survivor already has the winning type
+    r = bmp["row"]
+    assert r["etype"] == "Gene" and r["types"] == ["Gene", "Drug", "Biomarker"] and r["id"] == "ENT:bmp10"
+    assert r["ontology_id"] == "HGNC:20869" and r["xrefs"] == {"hgnc": "HGNC:20869"} and "BMP-10" in r["synonyms"]
+    pah = next(g for g in groups if g["key"] == "pah")
+    assert pah["olds"] == [] and pah["row"]["id"] == "ENT:pah"
+
+
+def test_merge_refuses_odd_relationship_types():
+    from app.graph.merge_entities import apply
+    groups = [{"eid": "a", "olds": ["b"], "row": {}}]
+    with pytest.raises(ValueError):
+        apply(lambda c, **p: [{"t": "X`]-() DETACH DELETE n //"}], lambda c, **p: None, groups)

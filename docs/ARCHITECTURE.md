@@ -67,7 +67,12 @@ flowchart LR
 (:Article {pmid, title, year, journal, full_text_available})
 (:Study {study_id, pmid, type, design, species, n, population})
 (:Chunk {chunk_id, pmid, section})            pointer only; text stays in MongoDB
-(:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway {id, name, synonyms, mesh_id|rxnorm|hgnc})
+(:Entity:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway {id: "ENT:<normalised name>", name, synonyms,
+   entity_type, entity_types, ontology_id, mesh_id|rxnorm|hgnc})
+   One node per name: a name extracted as different types in different papers (BMP10 as Gene and as Biomarker)
+   is one node, labelled with the highest-priority type (Gene > Drug > Pathway > Condition > Biomarker > Outcome
+   > Population); every type seen is kept in entity_types. Graphs written before this change are merged with
+   `python3 -m app.graph.merge_entities --apply`.
 
 (Article)-[:REPORTS]->(Study)-[:SUPPORTED_BY]->(Chunk)
 (Study)-[:TESTS]->(Drug)   (Study)-[:STUDIES]->(Condition)   (Study)-[:IN]->(Population)

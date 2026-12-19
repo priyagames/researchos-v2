@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .extractor import ArticleGraph
+from .extractor import ArticleGraph, norm
+from .queries import ENTITY_ID_PREFIX, ENTITY_LABELS, ENTITY_PRIORITY
 
 WriteFn = Callable[..., object]
 
@@ -47,24 +48,76 @@ SET sb.pmid = $pmid, sb.chunk_id = cid, sb.extracted_by = $by, sb.confidence = 1
 """
 
 
-def entity_merge(label: str) -> str:
-    return f"""
+LABEL_LIST = ":".join(ENTITY_LABELS)
+_SET_TYPE_LABEL = "\n".join(f"FOREACH (_ IN CASE WHEN etype = '{lbl}' THEN [1] ELSE [] END | SET n:{lbl})"
+                            for lbl in ENTITY_LABELS)
+
+# One node per entity name, whatever type each paper extracted it as. The node's type is the highest-priority type
+# seen across all papers (ENTITY_PRIORITY); its type label is reset to match, since a later paper can raise it.
+ENTITY_MERGE = f"""
 UNWIND $rows AS e
-MERGE (n:{label} {{id: e.id}})
+MERGE (n:Entity {{id: e.id}})
 ON CREATE SET n.name = e.name
-WITH n, e, reduce(acc = [], x IN coalesce(n.synonyms, []) + e.synonyms |
+WITH n, e, reduce(acc = [], x IN coalesce(n.entity_types, []) + e.types |
+     CASE WHEN x IS NULL OR x IN acc THEN acc ELSE acc + x END) AS types,
+     reduce(acc = [], x IN coalesce(n.synonyms, []) + e.synonyms |
      CASE WHEN x IS NULL OR x IN acc THEN acc ELSE acc + x END) AS syn
-SET n.synonyms = syn[..30], n.synonyms_text = reduce(t = '', x IN syn[..30] | t + ' ' + x)
+WITH n, e, types, syn, [t IN $priority WHERE t IN types][0] AS etype
+SET n.entity_types = types, n.entity_type = etype,
+    n.synonyms = syn[..30], n.synonyms_text = reduce(t = '', x IN syn[..30] | t + ' ' + x),
+    n.ontology_id = CASE WHEN n.ontology_id IS NULL OR e.top = etype THEN coalesce(e.ontology_id, n.ontology_id)
+                         ELSE n.ontology_id END
 SET n += e.xrefs
+REMOVE n:{LABEL_LIST}
+WITH n, etype
+{_SET_TYPE_LABEL}
 """
 
 
+def entity_key(name: str) -> str:
+    """The id an entity name maps to, or "" for a name with no identity of its own (never merged)."""
+    k = norm(name)
+    return f"{ENTITY_ID_PREFIX}{k}" if k else ""
+
+
+def entity_rows(entities) -> tuple[list[dict], dict[tuple[str, str], str]]:
+    """Group an article's entities by name: the same name extracted under two types becomes one row."""
+    rank = {lbl: i for i, lbl in enumerate(ENTITY_PRIORITY)}
+    groups: dict[str, list] = {}
+    id_of: dict[tuple[str, str], str] = {}
+    for e in entities:
+        eid = entity_key(e.name)
+        if not eid or e.label not in rank:
+            continue
+        groups.setdefault(eid, []).append(e)
+        id_of[(e.label, e.name)] = eid
+    rows = []
+    for eid, es in groups.items():
+        es = sorted(es, key=lambda x: rank[x.label])
+        top = es[0]
+        onto = next((x.id for x in es if x.id and not str(x.id).startswith("LOCAL:")), None)
+        if top.id and not str(top.id).startswith("LOCAL:"):
+            onto = top.id
+        syn, xrefs = [], {}
+        for x in es:
+            for v in [x.name, *x.synonyms[:20]]:
+                if v and v not in syn:
+                    syn.append(v)
+            for k, v in x.xrefs.items():
+                xrefs.setdefault(k, str(v))
+        for k, v in top.xrefs.items():  # the top type's ontology data wins
+            xrefs[k] = str(v)
+        rows.append({"id": eid, "name": top.name, "types": list(dict.fromkeys(x.label for x in es)), "top": top.label,
+                     "ontology_id": onto, "synonyms": syn[:20], "xrefs": xrefs})
+    return rows, id_of
+
+
 def rel_merge(rtype: str, src_label: str, tgt_label: str) -> str:
-    src_key = "study_id" if src_label == "Study" else "id"
+    src = "(s:Study {study_id: r.src})" if src_label == "Study" else "(s:Entity {id: r.src})"
     return f"""
 UNWIND $rows AS r
-MATCH (s:{src_label} {{{src_key}: r.src}})
-MATCH (t:{tgt_label} {{id: r.tgt}})
+MATCH {src}
+MATCH (t:Entity {{id: r.tgt}})
 MERGE (s)-[x:{rtype} {{pmid: r.pmid, chunk_id: r.chunk_id}}]->(t)
 SET x.extracted_by = r.by, x.confidence = r.confidence, x.study_id = r.study_id, x.direction = r.direction,
     x.effect_size = r.effect_size, x.p_value = r.p_value, x.evidence = r.evidence
@@ -89,16 +142,9 @@ def write_article(write: WriteFn, g: ArticleGraph, article: dict, chunk_meta: li
     if studies:
         stmts.append((STUDIES, {"pmid": pmid, "studies": studies, "by": extracted_by}))
 
-    by_label: dict[str, list[dict]] = {}
-    id_of: dict[tuple[str, str], str] = {}
-    for e in g.entities:
-        if not e.id:
-            continue
-        id_of[(e.label, e.name)] = e.id
-        by_label.setdefault(e.label, []).append({"id": e.id, "name": e.name, "synonyms": e.synonyms[:20],
-                                                 "xrefs": {k: str(v) for k, v in e.xrefs.items()}})
-    for label, rows in by_label.items():
-        stmts.append((entity_merge(label), {"rows": rows}))
+    ent_rows, id_of = entity_rows(g.entities)
+    if ent_rows:
+        stmts.append((ENTITY_MERGE, {"rows": ent_rows, "priority": list(ENTITY_PRIORITY)}))
 
     groups: dict[tuple[str, str, str], list[dict]] = {}
     written = 0
@@ -121,4 +167,4 @@ def write_article(write: WriteFn, g: ArticleGraph, article: dict, chunk_meta: li
     else:
         for cypher, params in stmts:
             write(cypher, **params)
-    return {"studies": len(studies), "entities": sum(len(v) for v in by_label.values()), "relations": written}
+    return {"studies": len(studies), "entities": len(ent_rows), "relations": written}
