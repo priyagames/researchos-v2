@@ -16,6 +16,7 @@
 services:
   - type: web
     name: researchos-v2-api
+    branch: answers/accuracy-checks
     runtime: docker
     region: singapore            # nearest Render region to Atlas AP_SOUTH_1 (Mumbai)
     plan: free
