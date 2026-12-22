@@ -372,11 +372,38 @@ function inline(parent, text, citationNumbers = new Map()) {
   parent.append(text.slice(last).replace(/\*\*/g, ""));
 }
 
+// One article, one number. Citation objects are keyed by (pmid, section) server-side, so a paper cited in two
+// sections arrives twice; numbering the raw list makes the body's numbers run ahead of the reference list.
+// renderAnswer and referenceView MUST number the same deduplicated list.
+function uniqueCitations(citations = []) {
+  const seen = new Set();
+  return citations.filter(c => (seen.has(String(c.pmid)) ? false : seen.add(String(c.pmid))));
+}
+
+// Every article the turn's text cites, numbered once. Starts from a.citations (which carries the metadata), then
+// appends a stub for any PMID that appears in the answer or summary but not in that list, so the reference list
+// is never missing an entry the body points at.
+function citationsForTurn(a) {
+  const cites = uniqueCitations(a.citations || []);
+  const known = new Set(cites.map(c => String(c.pmid)));
+  const text = `${a.answer || ""}\n${a.summary || ""}`;
+  for (const m of text.matchAll(/\[(PMID:[^\]]+)\]/g)) {
+    for (const part of m[1].split(/\s*;\s*/)) {
+      const pm = /^PMID:\s*(\d+)/.exec(part.trim());
+      if (pm && !known.has(pm[1])) {
+        known.add(pm[1]);
+        cites.push({ pmid: pm[1], section: "", title: null, year: null, authors: null, journal: null, unresolved: true });
+      }
+    }
+  }
+  return cites;
+}
+
 function renderAnswer(box, md, citations = []) {
   box.replaceChildren();
   let list = null;
   const citationNumbers = new Map();
-  citations.forEach((c, i) => citationNumbers.set(String(c.pmid), i + 1));
+  uniqueCitations(citations).forEach((c, i) => citationNumbers.set(String(c.pmid), i + 1));
   for (const raw of (md || "").split("\n")) {
     const line = raw.trim();
     if (!line) { list = null; continue; }
@@ -446,22 +473,18 @@ function evidenceView(a) {
         el("td", { class: "key" }, sourceLink(`PMID:${r.pmid}`), r.section ? ` §${r.section}` : "")))))));
 }
 
-function referenceView(a) {
-  const seen = new Set();
-  const citations = (a.citations || []).filter(c => {
-    if (seen.has(c.pmid)) return false;
-    seen.add(c.pmid);
-    return true;
-  });
-  if (!citations.length) return null;
+function referenceView(a, citations = null) {
+  const list = citations || citationsForTurn(a);
+  if (!list.length) return null;
   return el("div", { class: "references" },
     el("h3", {}, "References"),
-    el("ol", {}, ...citations.map((c, i) => el("li", {},
+    el("ol", {}, ...list.map((c, i) => el("li", {},
       c.authors ? `${c.authors}. ` : "",
       c.title ? `${c.title}. ` : "",
       c.journal ? el("em", {}, c.journal) : null,
-      c.year ? ` (${c.year}). ` : ". ",
-      sourceLink(`PMID:${c.pmid}`)))));
+      c.year ? ` (${c.year}). ` : c.unresolved ? "" : ". ",
+      sourceLink(`PMID:${c.pmid}`),
+      c.unresolved ? el("span", { class: "hint" }, " — citation metadata not resolved") : null))));
 }
 
 function answerUsage(a) {
@@ -523,15 +546,19 @@ function notices(a) {
 }
 
 function turnCard(a, i) {
+  // Number every article once, from a single list shared by the body, the summary and the reference list.
+  // Any PMID cited in the text but absent from a.citations is appended as a stub, so a citation never renders
+  // as a bare accession number that looks like a reference number.
+  const cites = citationsForTurn(a);
   const box = el("div", { class: "answer" });
-  renderAnswer(box, a.answer, a.citations || []);
+  renderAnswer(box, a.answer, cites);
   let summaryBox = null;
   const answerFirst = a.answer_first
     ? el("div", { class: "answer-first" }, el("h3", {}, "Answer"), el("p", {}, a.answer_first))
     : null;
   if (a.summary) {
     const sb = el("div", { class: "answer" });
-    renderAnswer(sb, a.summary, a.citations || []);
+    renderAnswer(sb, a.summary, cites);
     const more = (a.summary_missing_pmids || []);
     summaryBox = el("div", { class: "summary" }, el("h3", {}, "Summary"), sb,
       more.length ? el("p", { class: "hint" }, "Also in the full answer: ",
@@ -549,7 +576,7 @@ function turnCard(a, i) {
   return el("article", { class: "card turn", "aria-current": i === selected ? "true" : "false" },
     el("div", { class: "q" }, a.question),
     sub.length ? el("div", { class: "q-meta" }, sub.join(" · ")) : null,
-    answerFirst, summaryBox, box, evidenceView(a), referenceView(a), metaLine(a),
+    answerFirst, summaryBox, box, evidenceView(a), referenceView(a, cites), metaLine(a),
     ...notices(a), developerDetails(a), actions);
 }
 
