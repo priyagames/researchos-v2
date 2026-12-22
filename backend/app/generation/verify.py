@@ -42,7 +42,7 @@ TIER_ORDER = ("unstated", "single_preclinical", "replicated_preclinical", "case_
               "single_arm", "controlled_trial", "meta_analysis")
 STRONG_VERB_MIN_TIER = TIER_ORDER.index("observational")
 
-DEFECT_MODES = ("scope", "quantity", "absence", "selection", "strength")
+DEFECT_MODES = ("scope", "quantity", "absence", "selection", "strength", "scope_field")
 # vocabulary shared by every research question, in any field: it never identifies WHICH subject a phrase is about,
 # so a gap and a finding overlapping only here are not about the same thing
 GENERIC_TERMS = {
@@ -81,6 +81,8 @@ class VerifyReport:
     unsupported: list[str] = field(default_factory=list)  # claim text, worst first
     rewritten_gaps: list[str] = field(default_factory=list)
     dropped_gaps: list[str] = field(default_factory=list)  # contradicted by the answer's own evidence
+    # evidence rows carrying a scope value its own passage does not support: {row, fields, finding}
+    ungrounded_scope: list[dict] = field(default_factory=list)
     checked: int = 0
     calls: int = 0
 
@@ -88,7 +90,7 @@ class VerifyReport:
         return {"defects": self.defects, "defects_per_100_claims": self.defects_per_100_claims,
                 "claim_support_rate": self.claim_support_rate, "claims_checked": self.checked,
                 "verify_calls": self.calls, "unsupported_claims": self.unsupported,
-                "dropped_gaps": self.dropped_gaps,
+                "dropped_gaps": self.dropped_gaps, "ungrounded_scope": self.ungrounded_scope,
                 "flagged_claims": [{"where": c.where, "text": c.text, "verdict": c.verdict,
                                     "missing_qualifier": c.missing_qualifier, "defects": c.defects}
                                    for c in self.claims if c.defects]}
@@ -149,6 +151,37 @@ def quantity_defects(claim: Claim, passages: list[dict]) -> bool:
     for p in passages:
         have |= _numbers(p.get("text", ""))
     return bool(want - have)
+
+
+def scope_field_defects(row: dict, passages: list[dict]) -> list[str]:
+    """Scope fields whose value is in none of the row's own passages.
+
+    Requiring these fields is what stops a finding in one species reading as a general result - and it is also an
+    invitation to fill them in from expectation rather than from the article, which would trade one accuracy
+    problem for a worse one. So a stated value must be traceable to the passage.
+
+    Only values that CAN be checked without guesswork are checked: `n` and `magnitude` must have their numbers in
+    the passage, and `population` must share at least one word with it. `system` and `certainty` are
+    classifications rather than quotations (an article says "patients", not "human"; it describes a design without
+    naming its tier), so they are left to the scope check. "unstated" is never a defect - it is the honest value.
+    """
+    if not passages:
+        return []
+    text = " ".join(p.get("text", "") for p in passages)
+    nums, low = _numbers(text), re.sub(r"[^a-z0-9]+", " ", text.lower())
+    bad = []
+    for f in ("n", "magnitude"):
+        v = str(row.get(f) or "unstated")
+        if v != "unstated" and (_numbers(v) - nums):
+            bad.append(f)
+    pop = str(row.get("population") or "unstated")
+    if pop != "unstated":
+        terms = subject_terms(pop)
+        # lenient on purpose: one shared word is enough, so a different wording of the same group ("MCT rats" for
+        # "monocrotaline rats") passes and only a value with no footing in the passage is flagged
+        if terms and not any(t[:5] in low for t in terms):
+            bad.append("population")
+    return sorted(bad)
 
 
 def strength_defect(claim: Claim, tier_by_key: dict[tuple[str, str], str]) -> bool:
@@ -308,6 +341,14 @@ def verify_answer(svc, answer: str, summary: str, chunks: list[dict], rows: list
                 c.defects.append("strength")
         if use_llm and rep.claims:
             rep.calls = verify_claims(svc, rep.claims, chunks, max_calls=max_calls)
+        # a scope value the article does not support is worse than no value: blank it rather than keep it, and
+        # report it, so a required field cannot quietly become a fabricated one
+        for i, row in enumerate(rows or []):
+            bad = scope_field_defects(row, passages_for([(str(row.get("pmid")), row.get("section", ""))], chunks))
+            if bad:
+                rep.ungrounded_scope.append({"row": i, "fields": bad, "finding": row.get("finding", "")})
+                for f in bad:
+                    row[f] = "unstated"
         kept, dropped = scope_gaps(gaps, rows)
         rep.rewritten_gaps, rep.dropped_gaps = kept, dropped
         counts = dict.fromkeys(DEFECT_MODES, 0)
@@ -316,6 +357,7 @@ def verify_answer(svc, answer: str, summary: str, chunks: list[dict], rows: list
                 counts[d] = counts.get(d, 0) + 1
         counts["absence"] = len(absence_defects(answer))
         counts["selection"] = len(dropped)
+        counts["scope_field"] = sum(len(u["fields"]) for u in rep.ungrounded_scope)
         rep.defects = counts
         rep.checked = sum(1 for c in rep.claims if c.verdict != "unchecked")
         if rep.checked:

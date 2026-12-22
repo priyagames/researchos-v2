@@ -259,6 +259,20 @@ def write_report(rows: list[dict], agg: dict, out_dir: Path, has_ground_truth: b
         lines += ["", "> Recall is measured against the article workbook's question->article mapping. In the supplied catalogue "
                       "that mapping is a preliminary candidate list, not an expert-reviewed gold standard."]
     lines += ["", "## Aggregate", "", "| Metric | Value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in agg.items()]
+    # Accuracy and coverage, side by side. Fewer defects bought by vaguer answers is not an improvement: a drop in
+    # golden coverage or in findings reported alongside a drop in defects is the trade-off to catch, so the two are
+    # read together rather than from separate tables.
+    acc = {k: agg.get(k) for k in ("claim_support_rate", "defects_per_100_claims", "golden_coverage_answer",
+                                   "golden_coverage_retrieved", "citation_validity", "summary_coverage")}
+    if any(v is not None for v in acc.values()):
+        lines += ["", "## Accuracy vs coverage", "",
+                  "> Read these together. Fewer defects alongside lower golden coverage means the answers got "
+                  "vaguer, not better.", "", "| Metric | Value |", "|---|---|"]
+        lines += [f"| {k} | {v} |" for k, v in acc.items()]
+        totals = {k: v for k, v in agg.items() if k.startswith("defect_") and k.endswith("_total")}
+        if totals:
+            lines += ["", "| Defect mode | Total |", "|---|---|"] + [
+                f"| {k[len('defect_'):-len('_total')]} | {v} |" for k, v in sorted(totals.items())]
     rk = [k for k in (rows[0] if rows else {}) if k.startswith("recall@")]
     lines += ["", "## Per question", "",
               "| Q | " + " | ".join(["citation validity", "study types", "abstract-only", "latency s", *rk]) + " |",
@@ -347,7 +361,10 @@ def main(argv: list[str] | None = None) -> int:
 
 COMPARE_ALLOWED = ("llm_provider", "claude_model", "claude_extraction_model", "gemini_model", "gemini_extraction_model",
                    "rerank_model", "rerank_backend", "rerank_top_k", "retrieve_candidates", "max_chunks_per_article",
-                   "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens")
+                   "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens",
+                   # --compare CLAIM_VERIFY=0 runs the same questions without the scope check, so its effect on
+                   # defects AND on coverage can be read off one run instead of two
+                   "claim_verify", "claim_verify_max_calls")
 
 
 def compare_services(svc, pairs: list[str]):

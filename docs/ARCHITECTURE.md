@@ -102,7 +102,9 @@ question set asks about signalling pathways (TGF-β, BMPR2, eNOS/NO).
    capped by `CLAIM_VERIFY_MAX_CALLS`. Four further checks need no model call: a number that appears in no cited
    passage (`quantity`), an absence asserted about the world rather than the corpus (`absence`), a gap entry the
    answer's own evidence rows cover, which is dropped and reported (`selection`), and a settled-effect verb resting
-   on evidence below the observational tier (`strength`). Every evidence row also carries its scope — system,
+   on evidence below the observational tier (`strength`), and a scope value the cited passage cannot support
+   (`scope_field`), which is reported and reset to `unstated` - requiring the fields would otherwise invite
+   filling them in from expectation. Every evidence row also carries its scope — system,
    population, n, direction, magnitude and design tier — each `unstated` when the article does not state it, never
    inferred. Counts per mode, `claim_support_rate` and `defects_per_100_claims` are stored with the answer and
    reported per question and in aggregate by `app.eval.run_eval`, so a fix is measured across the whole question

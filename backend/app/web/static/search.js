@@ -147,6 +147,9 @@ function notices(a) {
           : c.missing_qualifier || "broader than the passage it cites";
     notes.push(`Check this sentence (${why}): ${c.text}`);
   }
+  for (const u of acc.ungrounded_scope || []) {
+    notes.push(`Scope blanked (${u.fields.join(", ")} not supported by the cited passage): ${u.finding}`);
+  }
   for (const g of acc.dropped_gaps || []) notes.push(`Dropped from the gap list (the answer reports on it): ${g}`);
   return notes.map(n => el("div", { class: "notice" }, n));
 }

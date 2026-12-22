@@ -94,6 +94,29 @@ def test_scope_fields_default_to_unstated_and_are_never_guessed():
     assert rows[0]["certainty"] == "unstated"  # an unknown tier is never kept as a tier
 
 
+def test_ungrounded_scope_values_are_blanked_not_kept(svc):
+    """Requiring the scope fields invites filling them in from expectation. A value the passage cannot support is
+    worse than no value, so it is reported and reset to 'unstated'."""
+    from app.generation.verify import scope_field_defects
+    ps = [{"pmid": "2", "section": "body", "section_title": "Body", "chunk_id": "2:body:0",
+           "text": "Recombinant BMP9 reversed pulmonary hypertension in monocrotaline rats."}]
+    invented = {"pmid": "2", "section": "Body", "finding": "BMP9 reversed PH", "population": "Sugen-hypoxia mice",
+                "n": "12", "magnitude": "40% fall in RVSP", "system": "rat", "certainty": "single_preclinical"}
+    assert sorted(scope_field_defects(invented, ps)) == ["magnitude", "n", "population"]
+    # a different wording of the same group still passes: one shared word is enough
+    ok = {**invented, "population": "MCT rats", "n": "unstated", "magnitude": "unstated"}
+    assert scope_field_defects(ok, ps) == []
+    # and with no passage to check against, nothing is asserted either way
+    assert scope_field_defects(invented, []) == []
+
+    rows = [dict(invented)]
+    rep, _ = verify_answer(svc, "BMP9 reversed PH [PMID:2 §Body].", "", ps, rows, [], use_llm=False)
+    assert rep.defects["scope_field"] == 3
+    assert rows[0]["population"] == "unstated" and rows[0]["n"] == "unstated"
+    assert rows[0]["system"] == "rat"  # a classification, not a quotation: left alone
+    assert rep.ungrounded_scope[0]["fields"] == sorted(rep.ungrounded_scope[0]["fields"])
+
+
 def test_verify_answer_reports_each_mode(svc):
     svc.llm.claim_verdict = "over_scoped"
     rows = [{"pmid": "1", "section": "Results", "certainty": "single_preclinical",
@@ -116,7 +139,8 @@ def test_answer_carries_the_accuracy_checks(ingested):
     res = answer_question(ingested, "Does empagliflozin reduce cardiac fibrosis?", store=True)
     assert res.accuracy["claims_checked"] >= 1
     assert res.claim_support_rate == 1.0  # FakeLLM reports every claim supported
-    assert set(res.accuracy["defects"]) == {"scope", "quantity", "absence", "selection", "strength"}
+    from app.generation.verify import DEFECT_MODES
+    assert set(res.accuracy["defects"]) == set(DEFECT_MODES)
     assert res.defects_per_100_claims is not None
     assert "verify" in res.retrieval_debug["timings"]
     assert ingested.llm.calls.count("verify_claims") >= 1
