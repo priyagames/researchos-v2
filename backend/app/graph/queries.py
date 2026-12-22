@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import re
 
-ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway")
+ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway", "Procedure")
 # One node per entity name. When papers extract the same name as different types (BMP10 as Gene in one paper and
 # Biomarker in another), the node gets the first of these types as its label; every type seen is kept in
 # `entity_types`. All entity nodes also carry the shared label `Entity`, keyed by id = "ENT:<normalised name>".
-ENTITY_PRIORITY = ("Gene", "Drug", "Pathway", "Condition", "Biomarker", "Outcome", "Population")
+ENTITY_PRIORITY = ("Gene", "Procedure", "Drug", "Pathway", "Condition", "Biomarker", "Outcome", "Population")
 ENTITY_ID_PREFIX = "ENT:"
 # Read queries take an entity's type from `entity_type`, falling back to its first label for older nodes.
 

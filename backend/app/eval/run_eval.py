@@ -49,6 +49,7 @@ def cache_key(question: str, use_graph: bool, svc) -> str:
     parts = [question, str(use_graph), svc.llm.answer_model, s.embed_model, s.rerank_backend, s.effective_rerank_model,
              str(s.rerank_top_k), str(s.retrieve_candidates), str(s.max_chunks_per_article),
              str(s.full_article_top_n), str(s.context_token_budget), PROMPT_VERSION,
+             f"plan={s.answer_plan},aspects={s.aspect_search},check={s.citation_check}",
              corpus_fingerprint(svc.db)]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -188,6 +189,12 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
                 "evidence_direct": (a.get("evidence_summary") or {}).get("direct", 0),
                 "evidence_indirect": (a.get("evidence_summary") or {}).get("indirect", 0),
                 "summary_coverage": a.get("summary_coverage"),
+                "claims_checked": (a.get("citation_check") or {}).get("checked"),
+                "claims_removed": (a.get("citation_check") or {}).get("removed"),
+                "claims_partial": (a.get("citation_check") or {}).get("partial"),
+                "removed_claims": "; ".join(c["claim"] for c in (a.get("citation_check") or {}).get("removed_claims", [])),
+                "aspects_covered": _aspects_covered(a.get("aspects") or []),
+                "aspects_missing": "; ".join(x["aspect"] for x in a.get("aspects") or [] if x.get("covered") == "no"),
                 "abstract_only_used": len(a.get("abstract_only_pmids", [])),
                 "insufficient_evidence": a.get("insufficient_evidence"),
                 "conflicts": len(a.get("conflicts", [])),
@@ -219,6 +226,12 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
     return rows
 
 
+def _aspects_covered(aspects: list[dict]) -> float | None:
+    scored = [{"yes": 1.0, "partial": 0.5, "no": 0.0}.get(a.get("covered")) for a in aspects]
+    scored = [x for x in scored if x is not None]
+    return round(sum(scored) / len(scored), 3) if scored else None
+
+
 def _all_keys(rows: list[dict]) -> list[str]:
     return list(dict.fromkeys(k for r in rows for k in r))
 
@@ -231,7 +244,8 @@ def _mean(vals) -> float | None:
 def aggregate(rows: list[dict]) -> dict:
     keys = [k for k in _all_keys(rows) if (k.startswith(("recall@", "golden_coverage", "t_", "rubric_"))
                                            and not k.endswith(("_reason", "_rationale"))) or k in
-            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "groundedness", "answer_relevance")]
+            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "groundedness", "answer_relevance",
+             "claims_checked", "claims_removed", "claims_partial", "aspects_covered")]
     agg = {k: _mean(r.get(k) for r in rows) for k in keys}
     agg["questions"] = len(rows)
     agg["errors"] = sum(1 for r in rows if r.get("error"))
@@ -386,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
 COMPARE_ALLOWED = ("llm_provider", "claude_model", "claude_extraction_model", "gemini_model", "gemini_extraction_model",
                    "rerank_model", "rerank_backend", "rerank_top_k", "retrieve_candidates", "max_chunks_per_article",
                    "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens",
-                   "graph_fact_passages")
+                   "answer_plan", "aspect_search", "citation_check", "graph_fact_passages")
 
 
 def compare_services(svc, pairs: list[str]):

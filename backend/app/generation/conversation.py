@@ -41,10 +41,14 @@ def corpus_fingerprint(db) -> str:
     return f"{n}:{(last or {}).get('updated_at')}"
 
 
-def answer_cache_key(svc, question: str, filters: dict, use_graph: bool, rerank: bool) -> str:
+def answer_cache_key(svc, question: str, filters: dict, use_graph: bool, rerank: bool,
+                     extra_coverage: bool = False) -> str:
     from .prompts import PROMPT_VERSION
     s = svc.settings
     parts = [norm_question(question), repr(sorted((filters or {}).items())), str(use_graph), str(rerank),
+             str(extra_coverage),
+             str(s.full_article_top_n if extra_coverage else 0),
+             str(s.context_token_budget if extra_coverage else 0),
              svc.llm.answer_model, s.embed_model, s.rerank_backend, s.effective_rerank_model, str(s.rerank_top_k),
              str(s.retrieve_candidates), str(s.max_chunks_per_article), PROMPT_VERSION, corpus_fingerprint(svc.db)]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()

@@ -24,7 +24,7 @@ from . import mongo
 
 log = logging.getLogger(__name__)
 
-ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway")
+ENTITY_LABELS = ("Drug", "Gene", "Condition", "Outcome", "Biomarker", "Population", "Pathway", "Procedure")
 
 
 def vector_index_definition(dim: int) -> dict:
@@ -133,13 +133,17 @@ NEO4J_CONSTRAINTS = [
     *[f"CREATE INDEX {lbl.lower()}_name IF NOT EXISTS FOR (n:{lbl}) ON (n.name)" for lbl in ENTITY_LABELS],
     "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE n.id IS UNIQUE",
     "CREATE INDEX study_type IF NOT EXISTS FOR (n:Study) ON (n.type)",
-    "CREATE FULLTEXT INDEX entity_names IF NOT EXISTS FOR (n:Drug|Gene|Condition|Outcome|Biomarker|Population|Pathway) "
-    "ON EACH [n.name, n.synonyms_text]",
+    "CREATE FULLTEXT INDEX entity_names IF NOT EXISTS FOR (n:Entity) ON EACH [n.name, n.synonyms_text]",
 ]
 
 
 def bootstrap_neo4j() -> dict:
     from . import neo4j
+    # The entity name index once listed each type label; it now covers the shared Entity label, so a new type
+    # (Procedure) is searchable without another index change. Rebuild it if it still has the old shape.
+    old = neo4j.run("SHOW FULLTEXT INDEXES YIELD name, labelsOrTypes WHERE name = 'entity_names' RETURN labelsOrTypes")
+    if old and old[0]["labelsOrTypes"] != ["Entity"]:
+        neo4j.write("DROP INDEX entity_names IF EXISTS")
     for stmt in NEO4J_CONSTRAINTS:
         neo4j.write(stmt)
     return {"neo4j_constraints": len(NEO4J_CONSTRAINTS), "instance": get_settings().neo4j_instance_name}

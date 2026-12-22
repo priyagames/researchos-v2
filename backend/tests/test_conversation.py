@@ -103,7 +103,8 @@ def test_off_topic_in_parallel_mode_still_skips_search_and_answer(client, svc, f
     calls = len(svc.llm.calls)
     a = _ask(client, question="Who won the cricket match yesterday?")
     assert a["off_topic"] is True and a["citations"] == [] and a["context"] == []
-    assert sorted(svc.llm.calls[calls:]) == ["question_entities", "question_scope"]  # no rerank, no answer
+    # no rerank, no answer: only the small calls that run alongside the scope check (graph entities, answer plan)
+    assert sorted(svc.llm.calls[calls:]) == ["answer_plan", "question_entities", "question_scope"]
 
 
 def test_each_answer_reports_its_tokens_and_cost(client, svc, fake_hybrid, monkeypatch):  # noqa: F811

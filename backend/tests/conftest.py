@@ -60,6 +60,13 @@ class FakeLLM:
         if tool_name == "question_entities":
             return {"entities": [{"name": "empagliflozin", "label": "Drug", "synonyms": []},
                                  {"name": "cardiac fibrosis", "label": "Condition", "synonyms": []}]}
+        if tool_name == "answer_plan":
+            return {"aspects": [{"aspect": "empagliflozin and cardiac fibrosis", "keywords": "fibrosis",
+                                 "query": "empagliflozin cardiac fibrosis"}]}
+        if tool_name == "verify_claims":  # everything supported, except claims the tests mark as unsupported
+            ids = re.findall(r"^### (C\d+)\nCLAIM: (.*)$", user, re.M)
+            return {"verdicts": [{"id": i, "support": "no" if "UNSUPPORTED" in c else "yes", "reason": "test"}
+                                 for i, c in ids]}
         if tool_name == "answer":
             keys = re.findall(r"\[PMID:[^\]]+\]", user)
             first = next((k for k in keys if "900002" in k), keys[0] if keys else "")

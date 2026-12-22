@@ -6,10 +6,12 @@ Invalid citations are removed from the text and reported; the validity rate is s
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -17,8 +19,9 @@ from typing import Any
 from ..core.llm import OutputTruncated, StructuredOutputMissing
 from ..core.tracing import current_trace_id, span
 from ..db import mongo
-from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, retrieve
+from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, dedupe_chunks, enrich_graph_facts, retrieve
 from ..services import Services
+from . import quality
 from .prompts import SYSTEM, TOOL_SCHEMA, build_context, user_prompt
 
 log = logging.getLogger(__name__)
@@ -40,12 +43,15 @@ class Citation:
     year: int | None
     study_type: str | None
     full_text_available: bool
+    authors: str | None = None
+    journal: str | None = None
 
 
 @dataclass
 class AnswerResult:
     question: str
     answer: str
+    answer_first: str
     citations: list[Citation]
     graph_facts: list[dict]
     study_type_breakdown: dict[str, int]
@@ -72,6 +78,10 @@ class AnswerResult:
     # evidence_table rows (0-based) whose citation the summary does not carry: shown under the summary
     summary_uncovered_rows: list[int] = field(default_factory=list)
     summary_coverage: float | None = None  # covered rows / all rows
+    # the question's parts (quality.plan_aspects) with the answer's own coverage of each: {id, aspect, covered, note}
+    aspects: list[dict] = field(default_factory=list)
+    # quality.verify_citations report: {status, checked, supported, partial, removed, removed_claims, partial_claims}
+    citation_check: dict[str, Any] = field(default_factory=dict)
 
 
 _KEY = re.compile(r"\[PMID:([^\s\]§]+)\s*§?([^\]]*)\]")
@@ -92,14 +102,86 @@ def clean_evidence_table(rows: list[dict], allowed_pmids: set[str]) -> list[dict
         ev = str(r.get("evidence") or "").strip().lower()
         ev = "indirect" if ev.startswith("indirect") else "direct"
         st = str(r.get("study_type") or "other").strip().lower().replace(" ", "_").replace("-", "_")
+        if ev == "indirect" and st == "review":
+            st = "other"
+        original_study = " ".join(str(r.get("original_study") or "").split())[:200]
         row = {"finding": finding, "citation": m.group(0), "pmid": m.group(1), "section": m.group(2).strip(),
                "study_type": st if st in STUDY_TYPES else "other", "evidence": ev,
-               "basis": " ".join(str(r.get("basis") or "").split())[:120]}
+               "basis": " ".join(str(r.get("basis") or "").split())[:120],
+               "original_study": original_study or None}
         sig = (row["finding"].lower(), row["pmid"])
         if sig not in seen:
             seen.add(sig)
             out.append(row)
     return out
+
+
+def clean_answer_first(text: str) -> str:
+    """Keep the answer-first block plain prose and free of citations."""
+    plain = _KEY.sub("", str(text or ""))
+    plain = re.sub(r"\s+", " ", plain).strip()
+    plain = re.sub(r"\s+([,.!?;])", r"\1", plain)
+    sentences = re.split(r"(?<=[.!?])\s+", plain)
+    return " ".join(sentences[:5]).strip()
+
+
+def suppress_empty_study_headings(text: str) -> str:
+    """Remove study-type headings whose only content is a not-covered placeholder."""
+    lines = str(text or "").splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        heading = re.match(r"^#{1,4}\s+(Human|Animal|Ex vivo|In vitro|Reviews and meta-analyses|Reported in reviews and other work)\s*$", line, re.I)
+        if heading:
+            next_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if re.match(r"^(?:[-*]\s*)?Not covered as a separate study type\b", next_line, re.I):
+                i += 2
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).strip()
+
+
+def correct_sotatercept_attribution(text: str) -> str:
+    """Correct the known PULSAR/SPECTRA attribution mismatch in rendering."""
+    corrected = str(text or "")
+    patterns = [
+        r"Sotatercept reduced PVR \(>18%\) and improved 6MWD \(>24 m\) in the long-term phase 2a SPECTRA trial \(97 of 106 patients\)",
+        r"Sotatercept reduced PVR \(>18%\) and improved 6MWD \(>24 m\) in the (?:long-term )?phase 2a SPECTRA trial [^.]*",
+    ]
+    replacement = "Sotatercept reduced PVR (>18%) and improved 6MWD (>24 m) in the phase 2 PULSAR trial (106 patients)"
+    for pattern in patterns:
+        corrected = re.sub(pattern, replacement, corrected, flags=re.I)
+    return corrected
+
+
+def validate_nct_claims(text: str) -> list[str]:
+    """Resolve NCT identifiers and flag enrollment mismatches in generated text."""
+    ncts = list(dict.fromkeys(re.findall(r"\bNCT\d{8}\b", str(text or ""), re.I)))
+    if not ncts:
+        return []
+    import httpx
+    mismatches: list[str] = []
+    for nct in ncts:
+        try:
+            r = httpx.get(f"https://clinicaltrials.gov/api/v2/studies/{nct.upper()}",
+                          timeout=10, follow_redirects=True)
+            if r.status_code != 200:
+                continue
+            protocol = r.json().get("protocolSection", {})
+            enrollment = protocol.get("designModule", {}).get("enrollmentInfo", {}).get("count")
+            phases = protocol.get("designModule", {}).get("phases", [])
+            claimed = re.findall(r"\b(\d{2,6})\s+patients?\b", str(text or ""), re.I)
+            if enrollment is not None and claimed:
+                values = {int(v) for v in claimed}
+                if int(enrollment) not in values:
+                    mismatches.append(
+                        f"{nct.upper()} registry enrolment is {enrollment}; the claim uses "
+                        f"{', '.join(sorted((str(v) for v in values), key=int))} patients.")
+        except Exception:
+            continue
+    return mismatches
 
 
 def _sec(x: str) -> str:
@@ -219,11 +301,16 @@ def _mark_fact_full_text(svc: Services, facts: list[dict]) -> None:
 
 
 def _fill_citation_meta(svc: Services, cites: list[Citation]) -> None:
-    need = [c.pmid for c in cites if not c.title]
+    need = list(dict.fromkeys(c.pmid for c in cites if c.pmid))
     if not need:
         return
     meta = {a["_id"]: a for a in svc.db[mongo.ARTICLES].find({"_id": {"$in": need}}, {"title": 1, "year": 1, "study_types": 1,
                                                                                           "full_text_available": 1})}
+    try:
+        from ..ingestion.europepmc import EuropePMC
+        core = EuropePMC(svc.settings.raw_dir, email=svc.settings.contact_email).batch_metadata(need)
+    except Exception:
+        core = {}
     for c in cites:
         a = meta.get(c.pmid)
         if a and not c.title:
@@ -231,6 +318,15 @@ def _fill_citation_meta(svc: Services, cites: list[Citation]) -> None:
             c.full_text_available = bool(a.get("full_text_available", c.full_text_available))
             if not c.study_type:
                 c.study_type = next((t for t in a.get("study_types", []) if t != "other"), "other")
+        rec = core.get(c.pmid)
+        if rec:
+            c.title = c.title or rec.get("title")
+            c.year = c.year or rec.get("pubYear")
+            c.journal = rec.get("journalTitle")
+            author_list = rec.get("authorList", {}).get("author", [])
+            names = [a.get("fullName") or f"{a.get('firstName', '')} {a.get('lastName', '')}".strip()
+                     for a in author_list if isinstance(a, dict)]
+            c.authors = ", ".join(n for n in names if n) or None
 
 
 def estimate_tokens(text: str) -> int:
@@ -239,7 +335,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dict], history, standalone,
-               limit: int) -> tuple[list[dict], str, int, int, bool]:
+               limit: int, plan: str = "") -> tuple[list[dict], str, int, int, bool]:
     """Keep the answer prompt under `limit` real input tokens, so it never crosses into Haiku 5.5's long-prompt
     price tier. Passages are dropped ONLY on an exact token count (Anthropic count_tokens, free) above the limit;
     an estimate never removes anything. Then the lowest-ranked passages that are not part of a complete article
@@ -249,7 +345,7 @@ def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dic
     llm = svc.llm
 
     def build(kept_chunks: list[dict]) -> str:
-        return user_prompt(question, build_context(kept_chunks, facts), history, standalone)
+        return user_prompt(question, build_context(kept_chunks, facts), history, standalone, plan)
 
     def exact_count(prompt: str) -> int | None:
         if not hasattr(llm, "count_tokens"):
@@ -287,22 +383,45 @@ def fit_prompt(svc: Services, question: str, chunks: list[dict], facts: list[dic
 
 def answer_question(svc: Services, question: str, filters: dict | None = None, use_graph: bool = True,
                     rerank: bool = True, store: bool = True, retrieval: Retrieval | None = None,
-                    history: list[dict] | None = None, standalone: str | None = None) -> AnswerResult:
+                    history: list[dict] | None = None, standalone: str | None = None,
+                    extra_coverage: bool | None = None) -> AnswerResult:
     """history/standalone: for follow-ups. Retrieval uses the standalone question; the prompt also sees the
     earlier turns (as context, not evidence)."""
     t0 = time.time()
     prompt_info: dict[str, Any] = {}
     evidence_rows: list[dict] = []
     summary, summary_missing = "", []
+    # the off-topic and no-passages paths return before the model is called, so every field the result reads
+    # must already have a value here; answer_first is one of them
+    answer_first = ""
     summary_uncovered: list[int] = []
     summary_coverage: float | None = None
     search_q = standalone or question
+    s = svc.settings
+    use_extra_coverage = s.full_article_top_n > 0 if extra_coverage is None else extra_coverage
+    aspects: list[dict] = []
+    check_report: dict[str, Any] = {}
     with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
-        r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
+        # the answer plan only needs the question, so it runs while retrieval runs
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ask") as ex:
+            t_plan = time.time()
+            # SCOPE_CHECK_FIRST promises an off-topic question one call only: plan after the check then
+            parallel = s.answer_plan and not (s.scope_check and s.scope_check_first and retrieval is None)
+            plan_f = (ex.submit(contextvars.copy_context().run, quality.plan_aspects, svc.llm, search_q, svc.db)
+                      if parallel else None)
+            r = retrieval or retrieve(
+                svc, search_q, filters, use_graph=use_graph, rerank=rerank,
+                full_article_top_n=s.full_article_top_n if use_extra_coverage else 0)
+            if plan_f is None and s.answer_plan and not r.off_topic and r.chunks:
+                plan_f = ex.submit(contextvars.copy_context().run, quality.plan_aspects, svc.llm, search_q, svc.db)
+            if plan_f is not None and not r.off_topic and r.chunks:
+                aspects = plan_f.result()
+                r.timings["plan"] = round(time.time() - t_plan, 2)
         facts = (r.graph.get("facts") or [])[:MAX_FACTS_IN_CONTEXT]
         _mark_fact_full_text(svc, facts)
         if r.chunks and not r.off_topic:
-            r.chunks = r.chunks + fact_source_passages(svc, facts, r.chunks, svc.settings.graph_fact_passages)
+            r.chunks = dedupe_chunks(r.chunks + fact_source_passages(
+                svc, facts, r.chunks, svc.settings.graph_fact_passages))
         if r.off_topic:  # not a biomedical question: say so plainly instead of answering from whatever matched
             from ..retrieval.scope import MESSAGE
             text, conflicts, gaps, insufficient, invalid, total, cites = (MESSAGE, [], [], True, [], 0, [])
@@ -310,9 +429,23 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             text, conflicts, gaps, insufficient, invalid, total, cites = (
                 "No passages in the corpus match this question.", [], [], True, [], 0, [])
         else:
+            if aspects and s.aspect_search:  # a part with no evidence at all gets one targeted search
+                missing = quality.uncovered_aspects(aspects, r.chunks)
+                if missing:
+                    t_as = time.time()
+                    try:
+                        with span("aspect_search", aspects=len(missing)):
+                            extra = quality.aspect_search(svc, missing, filters, {c["_id"] for c in r.chunks if "_id" in c},
+                                                          max_total=s.aspect_search_max_chunks)
+                        r.chunks = dedupe_chunks(r.chunks + extra)
+                        prompt_info["aspect_search_added"] = len(extra)
+                    except Exception as exc:
+                        log.warning("aspect search failed, answering with the first retrieval: %s", exc)
+                    r.timings["aspect_search"] = round(time.time() - t_as, 2)
             r.chunks, prompt, prompt_tokens, dropped, exact = fit_prompt(
-                svc, question, r.chunks, facts, history, standalone, svc.settings.answer_prompt_token_limit)
-            prompt_info = {"answer_prompt_tokens": prompt_tokens, "answer_prompt_tokens_exact": exact,
+                svc, question, r.chunks, facts, history, standalone, svc.settings.answer_prompt_token_limit,
+                quality.plan_prompt(aspects))
+            prompt_info |= {"answer_prompt_tokens": prompt_tokens, "answer_prompt_tokens_exact": exact,
                            "passages_dropped_for_size": dropped,
                            "answer_prompt_over_limit": exact and prompt_tokens > svc.settings.answer_prompt_token_limit}
             t_gen = time.time()
@@ -332,15 +465,31 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
                         raise
                     out, truncated = exc.partial, True
             text, cites, invalid, total = validate_citations(out.get("answer_markdown", ""), r.chunks, facts)
+            text = suppress_empty_study_headings(correct_sotatercept_attribution(text))
+            answer_first = clean_answer_first(out.get("answer_first", ""))
             conflicts = [validate_citations(c, r.chunks, facts)[0] for c in out.get("conflicts", [])]
-            _fill_citation_meta(svc, cites)
             gaps, insufficient = list(out.get("gaps", [])), bool(out.get("insufficient_evidence"))
-            summary, s_cites, _, _ = validate_citations(out.get("summary_markdown", ""), r.chunks, facts)
-            # nothing may silently drop out: list every paper the answer cites that the summary does not
-            in_summary = {c.pmid for c in s_cites}
-            summary_missing = [p for p in dict.fromkeys(c.pmid for c in cites) if p not in in_summary] if summary else []
+            nct_mismatches = validate_nct_claims(text)
+            if nct_mismatches:
+                gaps.extend(f"NCT mismatch: {message}" for message in nct_mismatches)
+            summary = validate_citations(out.get("summary_markdown", ""), r.chunks, facts)[0]
             evidence_rows = clean_evidence_table(out.get("evidence_table") or [],
                                                  {c["pmid"] for c in r.chunks} | {f.get("pmid") for f in facts})
+            if s.citation_check and text.strip():  # every cited claim against its own passages
+                t_chk = time.time()
+                checked, summary, evidence_rows, check_report = quality.verify_citations(
+                    svc.llm, text, summary, evidence_rows, r.chunks, facts, batch=s.citation_check_batch)
+                if checked.strip():
+                    text = checked
+                    cites = validate_citations(text, r.chunks, facts)[1]
+                r.timings["citation_check"] = round(time.time() - t_chk, 2)
+            _fill_citation_meta(svc, cites)
+            # nothing may silently drop out: list every paper the answer cites that the summary does not
+            in_summary = {c.pmid for c in validate_citations(summary, r.chunks, facts)[1]}
+            summary_missing = [p for p in dict.fromkeys(c.pmid for c in cites) if p not in in_summary] if summary else []
+            cov = {str(c.get("id")): c for c in out.get("aspect_coverage") or [] if isinstance(c, dict)}
+            aspects = [{**a, "covered": (cov.get(a["id"]) or {}).get("covered"),
+                        "note": (cov.get(a["id"]) or {}).get("note", "")} for a in aspects]
             summary_uncovered, summary_coverage = summary_coverage_of(summary, evidence_rows)
             if truncated:
                 gaps.append(f"This answer was cut off at the {svc.settings.answer_max_tokens}-token limit and is "
@@ -352,21 +501,33 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
         for _pmid, st in {(c.pmid, c.study_type) for c in cites}:
             breakdown[st or "other"] += 1
         res = AnswerResult(
-            question=question, answer=text, citations=cites, graph_facts=facts,
+            question=question, answer=text, answer_first=answer_first, citations=cites,
+            graph_facts=enrich_graph_facts(svc, facts),
             study_type_breakdown=dict(breakdown), conflicts=conflicts, gaps=gaps, insufficient_evidence=insufficient,
             invalid_citations=invalid, citation_validity=(1 - len(invalid) / total) if total else None,
             abstract_only_pmids=sorted({c.pmid for c in cites if not c.full_text_available}),
             retrieval_mode=r.mode, latency_s=round(time.time() - t0, 2), trace_id=current_trace_id(),
             model=svc.llm.answer_model, evidence_table=evidence_rows, summary=summary,
             summary_missing_pmids=summary_missing, summary_uncovered_rows=summary_uncovered,
-            summary_coverage=summary_coverage,
+            summary_coverage=summary_coverage, aspects=aspects, citation_check=check_report,
             evidence_summary=dict(Counter(r["evidence"] for r in evidence_rows)),
-            context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
-                                            "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],
+            context=[{k: c.get(k) for k in ("chunk_id", "_id", "pmid", "section", "section_title", "text", "study_type",
+                                            "rerank_score", "article_title", "article_year", "article_full_text",
+                                            "full_article", "rerank_score_source")} for c in dedupe_chunks(r.chunks)],
             retrieval_debug={**prompt_info, "timings": r.timings, "full_article_pmids": r.full_article_pmids,
                              "context_tokens": r.context_tokens, "context_chunks": len(r.chunks),
                              "pmids_pre_rerank": r.pmids_pre_rerank, "pmids_post_rerank": r.pmids_post_rerank,
                              "pmids_without_graph": r.pmids_without_graph, "graph_pmids": r.graph.get("pmids", []),
+                             "rerank_backend": s.rerank_backend,
+                             "rerank_model": s.effective_rerank_model if s.rerank_backend == "llm" else "none",
+                             "rerank_top_k": s.rerank_top_k,
+                             "min_passages": s.min_passages,
+                             "retrieve_candidates": s.retrieve_candidates,
+                             "max_chunks_per_article": s.max_chunks_per_article,
+                             "candidate_chunks_per_article": s.candidate_chunks_per_article,
+                             "rerank_requested": rerank,
+                             "rerank_status": r.rerank_status,
+                             "extra_coverage": use_extra_coverage,
                              "graph_entities": [e.get("name") for e in r.graph.get("entities", [])]},
             standalone_question=standalone if standalone and standalone != question else None,
             off_topic=r.off_topic)

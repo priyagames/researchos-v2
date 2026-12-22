@@ -603,7 +603,8 @@ def test_evidence_table_keeps_grounded_rows_and_labels_direct_or_indirect():
         {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
          "study_type": "animal", "evidence": "direct", "basis": "primary study in this article"},
         {"finding": "SGLT2 inhibitors lowered HF hospitalisation in trials.", "citation": "[PMID:900002 §Introduction]",
-         "study_type": "human", "evidence": "Indirect", "basis": "cited from other work"},
+         "study_type": "human", "evidence": "Indirect", "basis": "cited from other work",
+         "original_study": "EMPA-REG OUTCOME, 2015"},
         {"finding": "Made-up claim.", "citation": "[PMID:111 §Results]", "study_type": "human", "evidence": "direct",
          "basis": "x"},  # not an article the answer was given: dropped
         {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
@@ -615,6 +616,7 @@ def test_evidence_table_keeps_grounded_rows_and_labels_direct_or_indirect():
     assert [(r["pmid"], r["evidence"], r["study_type"]) for r in out] == [
         ("900002", "direct", "animal"), ("900002", "indirect", "human"), ("doc_0123456789ab", "direct", "in_vitro")]
     assert out[1]["section"] == "Introduction"
+    assert out[1]["original_study"] == "EMPA-REG OUTCOME, 2015"
 
 
 def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
@@ -629,6 +631,26 @@ def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
     uncovered, cov = summary_coverage_of(summary, rows)
     assert uncovered == [2] and cov == round(2 / 3, 3)  # the Discussion finding is listed, not lost
     assert summary_coverage_of("", []) == ([], None)
+
+
+def test_indirect_review_result_is_not_labelled_review():
+    from app.generation.answer import clean_evidence_table
+    out = clean_evidence_table([
+        {"finding": "Mouse TAC study reduced fibrosis.", "citation": "[PMID:2 §Discussion]",
+         "study_type": "review", "evidence": "indirect", "basis": "reported in review",
+         "original_study": "Smith et al., 2019"},
+    ], {"2"})
+    assert out[0]["study_type"] == "other"
+    assert out[0]["original_study"] == "Smith et al., 2019"
+
+
+def test_answer_first_and_empty_heading_formatting():
+    from app.generation.answer import clean_answer_first, suppress_empty_study_headings, correct_sotatercept_attribution
+    assert clean_answer_first("Mechanism one [PMID:1 §Results]. Mechanism two. Mechanism three.") == "Mechanism one. Mechanism two. Mechanism three."
+    text = "## Ex vivo\nNot covered as a separate study type\n\n## Animal\n- A finding."
+    assert suppress_empty_study_headings(text) == "## Animal\n- A finding."
+    sot = "Sotatercept reduced PVR (>18%) and improved 6MWD (>24 m) in the long-term phase 2a SPECTRA trial (97 of 106 patients)"
+    assert correct_sotatercept_attribution(sot) == "Sotatercept reduced PVR (>18%) and improved 6MWD (>24 m) in the phase 2 PULSAR trial (106 patients)"
 
 
 def test_judges_get_labelled_evidence_with_cited_passages_first():
