@@ -391,6 +391,9 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
     prompt_info: dict[str, Any] = {}
     evidence_rows: list[dict] = []
     summary, summary_missing = "", []
+    # the off-topic and no-passages paths return before the model is called, so every field the result reads
+    # must already have a value here; answer_first is one of them
+    answer_first = ""
     summary_uncovered: list[int] = []
     summary_coverage: float | None = None
     search_q = standalone or question
