@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     # price. Only when a prompt would exceed this are the lowest-ranked extra passages dropped (full articles never)
     answer_prompt_token_limit: int = 95000
     answer_max_tokens: int = 16000
+    # accuracy checks (generation/verify.py). The quantity, absence, selection and strength checks are free and
+    # always run; claim_verify adds the scope check, which re-reads each claim against its own passage alone
+    # (one extraction-model call per group of claims citing the same passages).
+    claim_verify: bool = True
+    claim_verify_max_calls: int = 12  # cap per answer; the largest claim groups are checked first
     # Gemini only (Claude's API no longer takes temperature): deciding calls run at 0, the answer at this value
     answer_temperature: float = 0.2
     # reuse the question-entity and rerank decisions for a question, so it selects the same papers every run

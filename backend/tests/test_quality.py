@@ -1,8 +1,6 @@
 """Answer quality and evaluation: diversity cap, graph-fact citations, golden key points, cheap eval modes."""
 from __future__ import annotations
 
-import pytest
-
 from app.db import mongo
 from app.eval.golden import coverage, key_points, library_number, parse_golden_text
 from app.generation.answer import validate_citations
@@ -58,26 +56,6 @@ def test_golden_coverage_uses_synonyms():
             "VCAM-1 and ICAM-1 rise; NF-kB is activated; barrier disruption increases leak.")
     cov, missing = coverage(pts, text)
     assert missing == ["MAPK"] and cov == round(5 / 6, 3)
-
-
-@pytest.fixture
-def ingested(svc, monkeypatch):
-    from test_pipeline import target
-
-    from app.ingestion.pipeline import Ingestor
-    from app.retrieval import pipeline as rp
-
-    def hybrid(db, query, qvec, filters=None, limit=60, **kw):
-        docs = list(db[mongo.CHUNKS].find(rp._mongo_post_filter(filters or {})))
-        for d in docs:
-            d.pop("embedding", None)
-            d["score"] = 1.0
-        return {"chunks": docs[:limit], "mode": "test", "vector": [], "text": []}
-    monkeypatch.setattr(rp, "hybrid_search", hybrid)
-    Ingestor(svc).run([target("900002", "PMC900002"), target("900001")])
-    import app.services as services
-    monkeypatch.setattr(services, "_default", svc)
-    return svc
 
 
 def test_eval_retrieval_only_and_answer_cache(ingested):

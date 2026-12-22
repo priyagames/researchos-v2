@@ -20,6 +20,7 @@ from ..db import mongo
 from ..retrieval.pipeline import MAX_FACTS_IN_CONTEXT, Retrieval, retrieve
 from ..services import Services
 from .prompts import SYSTEM, TOOL_SCHEMA, build_context, user_prompt
+from .verify import verify_answer
 
 log = logging.getLogger(__name__)
 
@@ -72,15 +73,30 @@ class AnswerResult:
     # evidence_table rows (0-based) whose citation the summary does not carry: shown under the summary
     summary_uncovered_rows: list[int] = field(default_factory=list)
     summary_coverage: float | None = None  # covered rows / all rows
+    # accuracy checks (generation/verify.py): every claim re-read against its own passage, plus the deterministic
+    # quantity, absence, selection and strength checks. Keys as VerifyReport.as_dict().
+    accuracy: dict[str, Any] = field(default_factory=dict)
+    claim_support_rate: float | None = None  # supported / checked claims
+    defects_per_100_claims: float | None = None
 
 
 _KEY = re.compile(r"\[PMID:([^\s\]§]+)\s*§?([^\]]*)\]")
 STUDY_TYPES = {"human", "animal", "ex_vivo", "in_vitro", "review", "other"}
+DIRECTIONS = {"increase", "decrease", "no_change", "mixed", "unstated"}
+# scope fields: the qualifiers a finding carries. Missing means "unstated", never a guessed value, because a
+# supplied default is exactly how a finding in one species or cell type comes to read as a general result.
+SCOPE_FIELDS = ("system", "population", "n", "direction", "magnitude", "certainty")
+
+
+def _scope_value(raw: object, limit: int = 120) -> str:
+    v = " ".join(str(raw or "").split())[:limit]
+    return v if v and v.lower() not in ("none", "n/a", "na", "null", "-", "not stated", "not reported") else "unstated"
 
 
 def clean_evidence_table(rows: list[dict], allowed_pmids: set[str]) -> list[dict]:
     """Keep only rows whose citation points at an article the answer was actually given; normalise the labels.
     A row the model cannot ground is dropped rather than shown with a made-up source."""
+    from .verify import TIER_ORDER
     out, seen = [], set()
     for r in rows or []:
         m = _KEY.search(str(r.get("citation") or ""))
@@ -95,6 +111,11 @@ def clean_evidence_table(rows: list[dict], allowed_pmids: set[str]) -> list[dict
         row = {"finding": finding, "citation": m.group(0), "pmid": m.group(1), "section": m.group(2).strip(),
                "study_type": st if st in STUDY_TYPES else "other", "evidence": ev,
                "basis": " ".join(str(r.get("basis") or "").split())[:120]}
+        row.update({f: _scope_value(r.get(f)) for f in SCOPE_FIELDS})
+        d = row["direction"].lower().replace(" ", "_").replace("-", "_")
+        row["direction"] = d if d in DIRECTIONS else "unstated"
+        tier = row["certainty"].lower().replace(" ", "_").replace("-", "_")
+        row["certainty"] = tier if tier in TIER_ORDER else "unstated"
         sig = (row["finding"].lower(), row["pmid"])
         if sig not in seen:
             seen.add(sig)
@@ -264,6 +285,7 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
     summary, summary_missing = "", []
     summary_uncovered: list[int] = []
     summary_coverage: float | None = None
+    accuracy: dict[str, Any] = {}
     search_q = standalone or question
     with span("ask", use_graph=use_graph, rerank=rerank, follow_up=bool(history)):
         r = retrieval or retrieve(svc, search_q, filters, use_graph=use_graph, rerank=rerank)
@@ -308,6 +330,15 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             evidence_rows = clean_evidence_table(out.get("evidence_table") or [],
                                                  {c["pmid"] for c in r.chunks} | {f.get("pmid") for f in facts})
             summary_uncovered, summary_coverage = summary_coverage_of(summary, evidence_rows)
+            # accuracy checks: scope fidelity per claim, plus the deterministic quantity, absence, selection and
+            # strength checks. A gap the answer's own evidence contradicts is dropped here, not shown.
+            t_ver = time.time()
+            # only real passages carry text to check against; a claim resting on a graph fact alone stays unchecked
+            report, gaps = verify_answer(svc, text, summary, r.chunks, evidence_rows, gaps,
+                                        use_llm=svc.settings.claim_verify,
+                                        max_calls=svc.settings.claim_verify_max_calls)
+            accuracy = report.as_dict()
+            r.timings["verify"] = round(time.time() - t_ver, 2)
             if truncated:
                 gaps.append(f"This answer was cut off at the {svc.settings.answer_max_tokens}-token limit and is "
                             f"incomplete. Raise ANSWER_MAX_TOKENS to get the whole answer.")
@@ -325,7 +356,9 @@ def answer_question(svc: Services, question: str, filters: dict | None = None, u
             retrieval_mode=r.mode, latency_s=round(time.time() - t0, 2), trace_id=current_trace_id(),
             model=svc.llm.answer_model, evidence_table=evidence_rows, summary=summary,
             summary_missing_pmids=summary_missing, summary_uncovered_rows=summary_uncovered,
-            summary_coverage=summary_coverage,
+            summary_coverage=summary_coverage, accuracy=accuracy,
+            claim_support_rate=accuracy.get("claim_support_rate"),
+            defects_per_100_claims=accuracy.get("defects_per_100_claims"),
             evidence_summary=dict(Counter(r["evidence"] for r in evidence_rows)),
             context=[{k: c.get(k) for k in ("chunk_id", "pmid", "section", "section_title", "study_type", "rerank_score",
                                             "article_title", "article_year", "article_full_text", "full_article")} for c in r.chunks],

@@ -62,6 +62,23 @@ function usageView(u, note) {
       el("td", { class: "num" }, num(v.output_tokens)), el("td", { class: "num" }, usd(v.cost_usd)))))));
 }
 
+// The qualifiers a finding carries. "unstated" is left out rather than shown: the point of the field is that the
+// article did not state it, and printing the word for every blank buries the ones that are filled in.
+const TIER_LABELS = {
+  meta_analysis: "meta-analysis", controlled_trial: "controlled trial", single_arm: "single-arm",
+  observational: "observational", case_report: "case report", replicated_preclinical: "replicated preclinical",
+  single_preclinical: "single preclinical",
+};
+
+function scopeText(r) {
+  const said = v => v && v !== "unstated" ? v : null;
+  const bits = [[said(r.system), said(r.population)].filter(Boolean).join(", "),
+    said(r.n) ? `n=${r.n}` : null,
+    [said(r.direction), said(r.magnitude)].filter(Boolean).join(" "),
+    said(r.certainty) ? TIER_LABELS[r.certainty] || r.certainty : null];
+  return bits.filter(Boolean).join(" · ");
+}
+
 // ---------- direct vs indirect evidence, one row per finding ----------
 function evidenceView(a) {
   const rows = a.evidence_table || [];
@@ -71,11 +88,12 @@ function evidenceView(a) {
   return el("details", { class: "evidence", open: true },
     el("summary", { class: "meta" }, el("span", {}, head)),
     el("div", { class: "table-wrap" }, el("table", {},
-      el("thead", {}, el("tr", {}, el("th", {}, "Finding"), el("th", {}, "Study type"), el("th", {}, "Evidence"),
-        el("th", {}, "Why"), el("th", {}, "Source"))),
+      el("thead", {}, el("tr", {}, el("th", {}, "Finding"), el("th", {}, "Study type"), el("th", {}, "Scope"),
+        el("th", {}, "Evidence"), el("th", {}, "Why"), el("th", {}, "Source"))),
       el("tbody", {}, ...rows.map(r => el("tr", {},
         el("td", { class: "title" }, r.finding),
         el("td", {}, STUDY_LABELS[r.study_type] || r.study_type),
+        el("td", { class: "hint" }, scopeText(r)),
         el("td", {}, el("span", { class: `tag ev-${r.evidence}` }, r.evidence === "direct" ? "Direct" : "Indirect")),
         el("td", { class: "hint" }, r.basis || ""),
         el("td", { class: "key" }, sourceLink(`PMID:${r.pmid}`), r.section ? ` §${r.section}` : "")))))));
@@ -101,6 +119,9 @@ function metaLine(a) {
     read ? el("span", {}, read) : null,
     el("span", {}, `${plural(new Set(a.citations.map(c => c.pmid)).size, "article")} cited · ${plural(a.citations.length, "citation")}${bd ? ` (${bd})` : ""}`),
     el("span", {}, a.citation_validity == null ? "no citations" : `citation validity ${Math.round(a.citation_validity * 100)}%`),
+    a.claim_support_rate == null ? null : el("span", {
+      title: "Share of cited sentences re-checked against their own passage alone and found to carry the same scope",
+    }, `claim support ${Math.round(a.claim_support_rate * 100)}% of ${(a.accuracy || {}).claims_checked || 0} checked`),
     a.cached ? el("span", {}, "served from history") : el("span", {}, `${a.latency_s}s`),
     el("span", {}, a.model), el("span", {}, `retrieval: ${a.retrieval_mode}`),
     dbg.answer_prompt_tokens ? el("span", { title: "Input tokens of the answer call (the 100K price tier is avoided)" },
@@ -118,6 +139,15 @@ function notices(a) {
   if ((a.conflicts || []).length) notes.push(`Conflicting evidence: ${a.conflicts.join(" · ")}`);
   if ((a.abstract_only_pmids || []).length) notes.push(`Relies on abstract-only articles: ${a.abstract_only_pmids.join(", ")}`);
   if ((a.invalid_citations || []).length) notes.push(`Removed citations not found in the retrieved context: ${a.invalid_citations.join(", ")}`);
+  const acc = a.accuracy || {};
+  for (const c of acc.flagged_claims || []) {
+    const why = c.verdict === "unsupported" ? "not stated in the passage it cites"
+      : c.defects.includes("quantity") ? "states a number that is in none of the passages it cites"
+        : c.defects.includes("strength") ? "claims more than its study design supports"
+          : c.missing_qualifier || "broader than the passage it cites";
+    notes.push(`Check this sentence (${why}): ${c.text}`);
+  }
+  for (const g of acc.dropped_gaps || []) notes.push(`Dropped from the gap list (the answer reports on it): ${g}`);
   return notes.map(n => el("div", { class: "notice" }, n));
 }
 

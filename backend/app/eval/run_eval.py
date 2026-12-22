@@ -148,12 +148,22 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
                 "evidence_direct": (a.get("evidence_summary") or {}).get("direct", 0),
                 "evidence_indirect": (a.get("evidence_summary") or {}).get("indirect", 0),
                 "summary_coverage": a.get("summary_coverage"),
+                "claim_support_rate": a.get("claim_support_rate"),
+                "defects_per_100_claims": a.get("defects_per_100_claims"),
+                "claims_checked": (a.get("accuracy") or {}).get("claims_checked", 0),
                 "abstract_only_used": len(a.get("abstract_only_pmids", [])),
                 "insufficient_evidence": a.get("insufficient_evidence"),
                 "conflicts": len(a.get("conflicts", [])),
                 "cost_usd": a.get("_cost_usd"),
                 "trace_id": a.get("trace_id"),
             })
+            # one column per accuracy defect mode, so a fix is measured across the whole question set rather
+            # than on the question it was tuned against
+            from ..generation.verify import DEFECT_MODES
+            defects = (a.get("accuracy") or {}).get("defects") or {}
+            for mode in DEFECT_MODES:
+                row[f"defect_{mode}"] = defects.get(mode, 0)
+            row["flagged_claims"] = len((a.get("accuracy") or {}).get("flagged_claims") or [])
             et = q.get("expected_study_types") or []
             got = set(a.get("study_type_breakdown", {}))
             row["study_type_coverage"] = (len(set(et) & got) / len(et)) if et else None
@@ -185,10 +195,16 @@ def _mean(vals) -> float | None:
 
 
 def aggregate(rows: list[dict]) -> dict:
-    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_")) or k in
-            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd")] if rows else []
+    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_", "defect_")) or k in
+            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "summary_coverage",
+             "claim_support_rate", "defects_per_100_claims")] if rows else []
     agg = {k: _mean(r.get(k) for r in rows) for k in keys}
     agg["questions"] = len(rows)
+    # defect totals across the set: what a release is judged on, per mode
+    for k in [k for k in (rows[0] if rows else {}) if k.startswith("defect_")]:
+        agg[f"{k}_total"] = sum(r.get(k) or 0 for r in rows)
+    agg["questions_with_defects"] = sum(
+        1 for r in rows if any(r.get(k) for k in r if k.startswith("defect_")))
     agg["errors"] = sum(1 for r in rows if r.get("error"))
     agg["answers_using_abstract_only"] = sum(1 for r in rows if r.get("abstract_only_used"))
     lat = sorted(r["latency_s"] for r in rows if isinstance(r.get("latency_s"), (int, float)))

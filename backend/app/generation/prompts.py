@@ -11,7 +11,7 @@ from collections import defaultdict
 GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
                ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
 
-PROMPT_VERSION = "5"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+PROMPT_VERSION = "6"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
 
 SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
 given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
@@ -27,7 +27,28 @@ Coverage:
   example NO/cGMP, PI3K-AKT, MAPK, NF-kB, TGF-beta/SMAD, BMP/BMPR, Notch, endothelin) and the functional
   consequences (NO, ROS, adhesion molecules, permeability, vascular tone), but only when the evidence supports them.
 - End with a short "Not covered by the retrieved evidence" line naming important aspects of the question that the
-  evidence does not address. Do not fill those gaps from your own knowledge.
+  evidence does not address. Do not fill those gaps from your own knowledge. Never list there anything the answer
+  itself reports: if you stated a finding about it, it is covered.
+
+Scope fidelity - the sentence may not be broader than the evidence behind it:
+- Carry over every qualifier the source attaches: species, strain or genotype, cell type, tissue, patient
+  population or subgroup, dose, route and timepoint. A result measured in one cell type, species or subgroup is
+  written as a result in that cell type, species or subgroup - never widened to a second one, to "cells" in
+  general, or to the whole population, even when the wider claim is plausible or well known.
+- A qualifier may be left out only when leaving it out does not widen the claim. When the article does not state
+  one, say nothing about it rather than supplying the usual value.
+- Use the article's own numbers. Do not round, convert, pool or carry a number from one experiment to another, and
+  state no figure the cited passage does not contain.
+
+Absence and certainty:
+- An absence you report is an absence in THIS evidence. Write "not covered by the retrieved evidence". Claim that
+  something does not exist, has never been studied or has never been tried only when a cited article states it, and
+  then cite that article.
+- Match the verb to the design. Say "causes", "prevents", "reverses", "proves", "is effective" or "improves
+  survival" only for human outcome evidence (a controlled trial, a meta-analysis, or a sizeable observational
+  study). For a single animal, tissue or cell experiment write "reported", "in this model", "associated with" or
+  "attenuated in <model>". Hedging a number while asserting the claim is worse than either: give the number the
+  article gives and let the verb carry the uncertainty.
 
 Study types - all are direct evidence:
 - Human, animal, ex vivo and in vitro studies are ALL direct experimental evidence and all carry equal standing as
@@ -62,6 +83,10 @@ Direct vs indirect evidence (evidence_table):
 - basis = a few words saying why, e.g. "primary study in this article", "reported in review",
   "cited from other work", "guideline recommendation", "authors' own meta-analysis".
 - Indirect is about where a result comes from, never a reason to report it with less detail.
+- Fill the scope fields from the article only: system (what it was done in), population (strain, genotype, cell
+  type or patient group), n, direction, magnitude, certainty (the design tier). Where the article does not state
+  one, the value is exactly "unstated". Never infer it, and never copy it from a neighbouring study. These fields
+  are the scope of the sentence you wrote: if the sentence says more than they do, narrow the sentence.
 
 Citations:
 - Cite every factual sentence with keys exactly as given in the evidence, e.g. [PMID:12345 §Results]. Never cite
@@ -93,8 +118,23 @@ TOOL_SCHEMA = {
                     "study_type": {"type": "string", "enum": ["human", "animal", "ex_vivo", "in_vitro", "review", "other"]},
                     "evidence": {"type": "string", "enum": ["direct", "indirect"]},
                     "basis": {"type": "string", "description": "Why direct or indirect, a few words."},
+                    "system": {"type": "string",
+                               "description": "What it was done in, as the article states it: human, a named species, "
+                                              "a named primary cell or cell line, tissue, or 'unstated'."},
+                    "population": {"type": "string",
+                                   "description": "Strain, genotype, cell type or patient group, or 'unstated'."},
+                    "n": {"type": "string", "description": "Sample size as stated, or 'unstated'."},
+                    "direction": {"type": "string",
+                                  "description": "increase | decrease | no_change | mixed | unstated."},
+                    "magnitude": {"type": "string",
+                                  "description": "Effect size with its unit, exactly as stated, or 'unstated'."},
+                    "certainty": {"type": "string",
+                                  "enum": ["meta_analysis", "controlled_trial", "single_arm", "observational",
+                                           "case_report", "replicated_preclinical", "single_preclinical", "unstated"],
+                                  "description": "Design tier of THIS finding, from the article."},
                 },
-                "required": ["finding", "citation", "study_type", "evidence", "basis"],
+                "required": ["finding", "citation", "study_type", "evidence", "basis", "system", "population", "n",
+                             "direction", "magnitude", "certainty"],
             },
         },
         "summary_markdown": {"type": "string",

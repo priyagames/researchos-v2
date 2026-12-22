@@ -95,6 +95,18 @@ question set asks about signalling pathways (TGF-β, BMPR2, eNOS/NO).
    labelling abstract-only sources and flagging conflicts and gaps.
 6. Every citation is checked against the context (PMID and section); invalid ones are removed and
    reported, and the validity rate is stored with the answer and its LangSmith trace id.
+7. Accuracy checks (`generation/verify.py`) run over the finished answer. A valid citation shows a claim points
+   at a real passage, not that it says what the passage says, so each cited sentence is re-read against **its own
+   passage alone** — the neighbouring passage in the answer prompt is what makes an overreach feel reasonable —
+   and marked `supported`, `over_scoped` or `unsupported`. Sentences citing the same passages share one call,
+   capped by `CLAIM_VERIFY_MAX_CALLS`. Four further checks need no model call: a number that appears in no cited
+   passage (`quantity`), an absence asserted about the world rather than the corpus (`absence`), a gap entry the
+   answer's own evidence rows cover, which is dropped and reported (`selection`), and a settled-effect verb resting
+   on evidence below the observational tier (`strength`). Every evidence row also carries its scope — system,
+   population, n, direction, magnitude and design tier — each `unstated` when the article does not state it, never
+   inferred. Counts per mode, `claim_support_rate` and `defects_per_100_claims` are stored with the answer and
+   reported per question and in aggregate by `app.eval.run_eval`, so a fix is measured across the whole question
+   set rather than on the question it was tuned against.
 
 ## Deployment (Render + Atlas + AuraDB)
 

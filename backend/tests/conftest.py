@@ -21,6 +21,7 @@ os.environ.setdefault("ROS_WEB_AUTOCREATE", "0")
 os.environ["LANGSMITH_API_KEY"] = ""  # tests never trace
 
 from app.core.config import Settings  # noqa: E402
+from app.db import mongo  # noqa: E402
 from app.models_ml.embedder import HashEmbedder  # noqa: E402
 from app.models_ml.reranker import NoReranker  # noqa: E402
 from app.services import Services  # noqa: E402
@@ -49,6 +50,7 @@ class FakeLLM:
         self.prompts: dict[str, str] = {}
         self.rewrite = "ok"
         self.in_scope = True
+        self.claim_verdict = "supported"  # what verify_claims reports back for every claim
 
     def structured(self, system, user, *, tool_name, schema, max_tokens=4000, model=None):
         self.calls.append(tool_name)
@@ -60,6 +62,9 @@ class FakeLLM:
         if tool_name == "question_entities":
             return {"entities": [{"name": "empagliflozin", "label": "Drug", "synonyms": []},
                                  {"name": "cardiac fibrosis", "label": "Condition", "synonyms": []}]}
+        if tool_name == "verify_claims":
+            ids = [int(n) for n in re.findall(r"^(\d+)\. ", user, re.M)]
+            return {"checks": [{"id": i, "verdict": self.claim_verdict, "missing_qualifier": ""} for i in ids]}
         if tool_name == "answer":
             keys = re.findall(r"\[PMID:[^\]]+\]", user)
             first = next((k for k in keys if "900002" in k), keys[0] if keys else "")
@@ -154,6 +159,28 @@ def settings(tmp_path):
                     anthropic_api_key="x", claude_model="fake-claude", raw_dir=str(tmp_path / "raw"),
                     reports_dir=str(tmp_path / "reports"), pdf_dir=str(tmp_path / "pdfs"), max_articles=200,
                     chunk_min_tokens=20, chunk_max_tokens=60)
+
+
+@pytest.fixture
+def ingested(svc, monkeypatch):
+    """A small ingested corpus (one full-text article, one abstract-only) with hybrid search faked, since
+    mongomock has no Atlas Search. Shared by the answer-quality and accuracy-check tests."""
+    from test_pipeline import target
+
+    from app.ingestion.pipeline import Ingestor
+    from app.retrieval import pipeline as rp
+
+    def hybrid(db, query, qvec, filters=None, limit=60, **kw):
+        docs = list(db[mongo.CHUNKS].find(rp._mongo_post_filter(filters or {})))
+        for d in docs:
+            d.pop("embedding", None)
+            d["score"] = 1.0
+        return {"chunks": docs[:limit], "mode": "test", "vector": [], "text": []}
+    monkeypatch.setattr(rp, "hybrid_search", hybrid)
+    Ingestor(svc).run([target("900002", "PMC900002"), target("900001")])
+    import app.services as services
+    monkeypatch.setattr(services, "_default", svc)
+    return svc
 
 
 @pytest.fixture
