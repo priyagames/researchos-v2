@@ -558,7 +558,6 @@ function developerDetails(a) {
 function notices(a) {
   const notes = [];
   if (a.off_topic) return [];  // the answer already says why; counts and gap notes would be noise
-  if (a.insufficient_evidence) notes.push("The corpus does not fully answer this question.");
   if ((a.gaps || []).length) notes.push(`Gaps: ${a.gaps.join(" · ")}`);
   if ((a.conflicts || []).length) notes.push(`Conflicting evidence: ${a.conflicts.join(" · ")}`);
   if ((a.abstract_only_pmids || []).length) notes.push(`Relies on abstract-only articles: ${a.abstract_only_pmids.join(", ")}`);
