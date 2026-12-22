@@ -139,6 +139,34 @@ def test_rrf():
     assert abs(dict(fused)["b"] - (1 / 62 + 1 / 61)) < 1e-12
 
 
+def test_empty_rank_fusion_falls_back_to_vector_and_text_search(monkeypatch):
+    from app.retrieval import hybrid_retriever
+
+    vector = {"_id": "32133741:abstract:0", "pmid": "32133741", "text": "target paper"}
+    text = {"_id": "other:abstract:0", "pmid": "other", "text": "text match"}
+
+    class Collection:
+        def aggregate(self, pipeline):
+            stage = pipeline[0]
+            if "$rankFusion" in stage:
+                return []
+            if "$vectorSearch" in stage:
+                return [vector]
+            if "$search" in stage:
+                return [text]
+            raise AssertionError(f"unexpected pipeline stage: {stage}")
+
+    class Database:
+        def __getitem__(self, key):
+            return Collection()
+
+    monkeypatch.setattr(hybrid_retriever, "_rank_fusion_supported", None)
+    result = hybrid_retriever.hybrid_search(Database(), "HFpEF", [0.1], limit=10)
+
+    assert result["mode"] == "python_rrf"
+    assert {chunk["pmid"] for chunk in result["chunks"]} == {"32133741", "other"}
+
+
 def test_extractor_drops_unverified_and_invalid():
     a = parse_jats((FIX / "jats_full.xml").read_text())
     chunks = [{"chunk_id": c.chunk_id, "section": c.section, "section_title": c.section_title, "text": c.text,

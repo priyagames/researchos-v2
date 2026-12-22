@@ -87,8 +87,10 @@ def hybrid_search(db, query: str, qvec: list[float], filters: dict | None = None
             try:
                 docs = list(coll.aggregate(pipeline))
                 _rank_fusion_supported = True
-                sp.update(metadata={"mode": "rankFusion", "n": len(docs)})
-                return {"chunks": docs, "mode": "rankFusion", "vector": [], "text": []}
+                if docs:
+                    sp.update(metadata={"mode": "rankFusion", "n": len(docs)})
+                    return {"chunks": docs, "mode": "rankFusion", "vector": [], "text": []}
+                log.info("$rankFusion returned no candidates; retrying vector and text search separately")
             except OperationFailure as exc:
                 log.info("$rankFusion unavailable (%s); using Python RRF", exc.code)
                 _rank_fusion_supported = False
