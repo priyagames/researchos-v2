@@ -4,9 +4,10 @@
 # MongoDB Atlas and Neo4j AuraDB are external NEW instances (see infra/provision/); the app refuses to start
 # against the original researchoscv ones.
 #
-#   researchos-v2-api   web service: FastAPI + dashboards (/ingest, /search, /eval) + ingestion jobs.
+#   researchos-v2-api   free web service: FastAPI + dashboards (/ingest, /search, /eval) + ingestion jobs.
 #                       No models service: the LLM, embeddings and reranking are API calls.
 #
+# Free services sleep when idle and have ephemeral storage; files under /app/data are lost on restart/redeploy.
 # After the first deploy:
 #   1. Copy the service's outbound IP ranges (service -> Connect -> Outbound) into the Atlas IP access list:
 #        ALLOW_IPS="<ranges>" infra/provision/atlas.sh   (never 0.0.0.0/0)
@@ -17,15 +18,11 @@ services:
     name: researchos-v2-api
     runtime: docker
     region: singapore            # nearest Render region to Atlas AP_SOUTH_1 (Mumbai)
-    plan: starter                # free instances sleep and would kill running ingestion jobs
+    plan: free
     dockerContext: ./backend
     dockerfilePath: ./backend/Dockerfile
     healthCheckPath: /healthz
     autoDeploy: true
-    disk:                        # raw JATS/JSON + reports survive redeploys
-      name: researchos-v2-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: APP_NAME
         value: researchos-v2
@@ -78,11 +75,11 @@ services:
       - key: LANGSMITH_TRACING
         value: "true"
       - key: RAW_DIR
-        value: /var/data/raw
+        value: /app/data/raw
       - key: REPORTS_DIR
-        value: /var/data/reports
+        value: /app/data/reports
       - key: PDF_DIR
-        value: /var/data/pdfs
+        value: /app/data/pdfs
       - key: CONTACT_EMAIL
         sync: false
       - key: NCBI_API_KEY

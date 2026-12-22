@@ -603,7 +603,8 @@ def test_evidence_table_keeps_grounded_rows_and_labels_direct_or_indirect():
         {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
          "study_type": "animal", "evidence": "direct", "basis": "primary study in this article"},
         {"finding": "SGLT2 inhibitors lowered HF hospitalisation in trials.", "citation": "[PMID:900002 §Introduction]",
-         "study_type": "human", "evidence": "Indirect", "basis": "cited from other work"},
+         "study_type": "human", "evidence": "Indirect", "basis": "cited from other work",
+         "original_study": "EMPA-REG OUTCOME, 2015"},
         {"finding": "Made-up claim.", "citation": "[PMID:111 §Results]", "study_type": "human", "evidence": "direct",
          "basis": "x"},  # not an article the answer was given: dropped
         {"finding": "Empagliflozin reduced fibrosis in TAC mice.", "citation": "[PMID:900002 §Results]",
@@ -615,6 +616,7 @@ def test_evidence_table_keeps_grounded_rows_and_labels_direct_or_indirect():
     assert [(r["pmid"], r["evidence"], r["study_type"]) for r in out] == [
         ("900002", "direct", "animal"), ("900002", "indirect", "human"), ("doc_0123456789ab", "direct", "in_vitro")]
     assert out[1]["section"] == "Introduction"
+    assert out[1]["original_study"] == "EMPA-REG OUTCOME, 2015"
 
 
 def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
@@ -629,3 +631,214 @@ def test_summary_coverage_lists_every_finding_the_summary_leaves_out():
     uncovered, cov = summary_coverage_of(summary, rows)
     assert uncovered == [2] and cov == round(2 / 3, 3)  # the Discussion finding is listed, not lost
     assert summary_coverage_of("", []) == ([], None)
+
+
+def test_indirect_review_result_is_not_labelled_review():
+    from app.generation.answer import clean_evidence_table
+    out = clean_evidence_table([
+        {"finding": "Mouse TAC study reduced fibrosis.", "citation": "[PMID:2 §Discussion]",
+         "study_type": "review", "evidence": "indirect", "basis": "reported in review",
+         "original_study": "Smith et al., 2019"},
+    ], {"2"})
+    assert out[0]["study_type"] == "other"
+    assert out[0]["original_study"] == "Smith et al., 2019"
+
+
+def test_answer_first_and_empty_heading_formatting():
+    from app.generation.answer import clean_answer_first, suppress_empty_study_headings, correct_sotatercept_attribution
+    assert clean_answer_first("Mechanism one [PMID:1 §Results]. Mechanism two. Mechanism three.") == "Mechanism one. Mechanism two. Mechanism three."
+    text = "## Ex vivo\nNot covered as a separate study type\n\n## Animal\n- A finding."
+    assert suppress_empty_study_headings(text) == "## Animal\n- A finding."
+    sot = "Sotatercept reduced PVR (>18%) and improved 6MWD (>24 m) in the long-term phase 2a SPECTRA trial (97 of 106 patients)"
+    assert correct_sotatercept_attribution(sot) == "Sotatercept reduced PVR (>18%) and improved 6MWD (>24 m) in the phase 2 PULSAR trial (106 patients)"
+
+
+def test_judges_get_labelled_evidence_with_cited_passages_first():
+    """The groundedness / rubric judges must see what the answer cited, labelled like its citations; a plain
+    50-60K-character prefix hid most of a 75-95K-token context and had no labels to check citations against."""
+    from types import SimpleNamespace as NS
+
+    from app.eval.run_eval import judge_evidence
+    chunks = [{"chunk_id": f"P{i}:results:0", "pmid": f"P{i}", "section": "results", "section_title": "Results",
+               "text": f"passage {i} " + "x" * 3000} for i in range(60)]
+    r = NS(chunks=chunks, graph={"facts": [{"pmid": "P1", "source": "BMPR2", "rel": "AFFECTS", "target": "PAH",
+                                            "evidence": "loss of BMPR2"}]})
+    cits = [{"pmid": "P59", "section": "Results", "chunk_ids": ["P59:results:0"]}]  # the LAST-ranked passage
+    ev = judge_evidence(r, cits, limit=20000)
+    assert ev.startswith("[PMID:P59 §Results] (cited)\npassage 59")  # cited first, labelled
+    assert "[PMID:P0 §Results]\npassage 0" in ev and "passage 30" not in ev  # then the rest, up to the limit
+    assert "[graph fact PMID:P1] BMPR2 AFFECTS PAH" in ev
+
+
+def test_judge_evidence_loads_cited_passages_missing_from_retrieval(svc):
+    """A cached answer may cite passages today's retrieval does not return: they come from MongoDB by chunk_id."""
+    from types import SimpleNamespace as NS
+
+    from app.db import mongo
+    from app.eval.run_eval import judge_evidence
+    svc.db[mongo.CHUNKS].insert_one({"_id": "36017548:results:2", "chunk_id": "36017548:results:2", "pmid": "36017548",
+                                     "section": "results", "section_title": "Results", "text": "guideline passage"})
+    r = NS(chunks=[{"chunk_id": "X:results:0", "pmid": "X", "section": "results", "text": "other"}], graph={})
+    ev = judge_evidence(r, [{"pmid": "36017548", "chunk_ids": ["36017548:results:2"]}], db=svc.db)
+    assert ev.startswith("[PMID:36017548 §Results] (cited)\nguideline passage")
+
+
+def test_graph_facts_bring_their_source_passage_when_the_article_is_absent(svc):
+    """A fact from an article with no passage in the evidence brings the passage it was extracted from."""
+    from app.db import mongo
+    from app.generation.answer import fact_source_passages
+    svc.db[mongo.ARTICLES].insert_one({"_id": "36017548", "title": "2022 ESC/ERS guidelines", "year": 2022})
+    svc.db[mongo.CHUNKS].insert_many([
+        {"_id": "36017548:results:4", "chunk_id": "36017548:results:4", "pmid": "36017548", "section": "results",
+         "section_title": "Results", "text": "Sotatercept reduced PVR in a phase 2 trial.", "embedding": [0.1]},
+        {"_id": "A:results:0", "chunk_id": "A:results:0", "pmid": "A", "section": "results", "text": "x"}])
+    chunks = [{"chunk_id": "A:results:1", "pmid": "A", "section": "results", "text": "in evidence"}]
+    facts = [{"pmid": "36017548", "chunk_id": "36017548:results:4", "source": "Sotatercept", "rel": "AFFECTS"},
+             {"pmid": "A", "chunk_id": "A:results:0"},          # article already in the evidence: nothing added
+             {"pmid": "B", "chunk_id": "B:results:9"}]          # chunk not stored: skipped
+    out = fact_source_passages(svc, facts, chunks, limit=8)
+    assert [c["chunk_id"] for c in out] == ["36017548:results:4"]
+    assert out[0]["article_title"] == "2022 ESC/ERS guidelines" and out[0]["from_graph_fact"] and "embedding" not in out[0]
+    assert fact_source_passages(svc, facts, chunks, limit=0) == []
+
+
+# ---------- one node per entity name ----------
+
+def test_entity_rows_one_row_per_name():
+    from app.graph.extractor import EntityX
+    from app.graph.writer import entity_rows
+    rows, id_of = entity_rows([EntityX("BMP10", "Biomarker", id="LOCAL:biomarker:bmp10"),
+                               EntityX("BMP10", "Gene", ["bone morphogenetic protein 10"], id="HGNC:20869",
+                                       xrefs={"hgnc": "HGNC:20869"}),
+                               EntityX("Serotonin", "Drug", id="RXNORM:1")])
+    assert len(rows) == 2
+    bmp = next(r for r in rows if r["name"] == "BMP10")
+    assert bmp["id"] == "ENT:bmp10" and bmp["types"] == ["Gene", "Biomarker"] and bmp["top"] == "Gene"
+    assert bmp["ontology_id"] == "HGNC:20869" and "bone morphogenetic protein 10" in bmp["synonyms"]
+    assert id_of[("Biomarker", "BMP10")] == id_of[("Gene", "BMP10")] == "ENT:bmp10"
+
+
+def test_writer_merges_entities_by_name_and_links_by_entity_id():
+    from app.graph.extractor import ArticleGraph, EntityX, RelationX
+    from app.graph.writer import write_article
+    g = ArticleGraph("1", entities=[EntityX("BMP10", "Biomarker", id="LOCAL:biomarker:bmp10"),
+                                    EntityX("BMP10", "Gene", id="HGNC:20869"), EntityX("SMAD", "Pathway", id="M:1")],
+                     relations=[RelationX("REGULATES", "BMP10", "SMAD", "Biomarker", "Pathway", "1:results:0", "q")])
+    calls = []
+    out = write_article(lambda c, **p: calls.append((c, p)), g, {"title": "t"}, [{"chunk_id": "1:results:0", "section": "results"}], "x")
+    merges = [(c, p) for c, p in calls if "MERGE (n:Entity" in c]
+    assert len(merges) == 1 and out["entities"] == 2 and out["relations"] == 1
+    assert "REMOVE n:Drug:Gene" in merges[0][0] and "SET n:Gene)" in merges[0][0]
+    rel = next((c, p) for c, p in calls if "[x:REGULATES" in c)
+    assert "(s:Entity {id: r.src})" in rel[0] and rel[1]["rows"][0]["src"] == "ENT:bmp10"
+
+
+def test_merge_plan_groups_duplicates():
+    from app.graph.merge_entities import plan
+    nodes = [{"eid": "a", "labels": ["Biomarker"], "types": None, "degree": 5,
+              "props": {"name": "BMP10", "id": "LOCAL:biomarker:bmp10"}},
+             {"eid": "b", "labels": ["Gene"], "types": None, "degree": 1,
+              "props": {"name": "BMP10", "id": "HGNC:20869", "hgnc": "HGNC:20869", "synonyms": ["BMP-10"]}},
+             {"eid": "c", "labels": ["Drug"], "types": None, "degree": 2, "props": {"name": "bmp10", "id": "MESH:C1"}},
+             {"eid": "d", "labels": ["Condition"], "types": None, "degree": 1, "props": {"name": "PAH", "id": "MESH:D2"}},
+             {"eid": "e", "labels": ["Outcome"], "types": None, "degree": 0, "props": {"name": "--", "id": ""}}]
+    groups, report = plan(nodes)
+    assert report["no_name"] == 1 and len(groups) == 2
+    bmp = next(g for g in groups if g["key"] == "bmp10")
+    assert bmp["eid"] == "b" and sorted(bmp["olds"]) == ["a", "c"]  # survivor already has the winning type
+    r = bmp["row"]
+    assert r["etype"] == "Gene" and r["types"] == ["Gene", "Drug", "Biomarker"] and r["id"] == "ENT:bmp10"
+    assert r["ontology_id"] == "HGNC:20869" and r["xrefs"] == {"hgnc": "HGNC:20869"} and "BMP-10" in r["synonyms"]
+    pah = next(g for g in groups if g["key"] == "pah")
+    assert pah["olds"] == [] and pah["row"]["id"] == "ENT:pah"
+
+
+def test_merge_refuses_odd_relationship_types():
+    from app.graph.merge_entities import apply
+    groups = [{"eid": "a", "olds": ["b"], "row": {}}]
+    with pytest.raises(ValueError):
+        apply(lambda c, **p: [{"t": "X`]-() DETACH DELETE n //"}], lambda c, **p: None, groups)
+
+
+def test_merge_ids_only_exact_headings():
+    from app.graph.concepts import merge_ids
+    assert merge_ids("Estrogen", {"mesh_id": "D004967", "mesh_label": "Estrogens"}) == ["MESH:D004967"]
+    # a broader heading never merges: HFrEF and HFpEF both look up to "Heart Failure"
+    assert merge_ids("Heart failure with reduced ejection fraction", {"mesh_id": "D006333", "mesh_label": "Heart Failure"}) == []
+    assert merge_ids("BMP10", {"hgnc": "HGNC:20869"}) == ["HGNC:20869"]
+    assert merge_ids("empagliflozin", {"rxnorm": "1545653"}) == ["RXNORM:1545653"]
+
+
+def test_find_abbreviations():
+    from app.graph.concepts import find_abbreviations, paper_abbreviations
+    text = ("Patients with pulmonary arterial hypertension (PAH) and heart failure with reduced ejection fraction "
+            "(HFrEF) were enrolled (n = 40). Right ventricular systolic pressure (RVSP) rose (Fig. 2).")
+    got = dict(find_abbreviations(text))
+    assert got["PAH"] == "pulmonary arterial hypertension"
+    assert got["HFrEF"] == "heart failure with reduced ejection fraction"
+    assert got["RVSP"] == "Right ventricular systolic pressure"
+    assert "n = 40" not in got and "Fig. 2" not in got
+    assert paper_abbreviations([{"text": text}])["PAH"] == "pulmonary arterial hypertension"
+
+
+def test_expand_abbreviations_paper_scoped_and_not_genes():
+    from app.graph.concepts import expand_abbreviations
+    from app.graph.extractor import ArticleGraph, EntityX, RelationX
+    g = ArticleGraph("7", entities=[EntityX("PAH", "Condition"), EntityX("BMP10", "Gene"),
+                                    EntityX("pulmonary arterial hypertension", "Condition")],
+                     relations=[RelationX("ASSOCIATED_WITH", "BMP10", "PAH", "Gene", "Condition", "7:r:0", "q")])
+    n = expand_abbreviations(g, {"PAH": "pulmonary arterial hypertension", "BMP10": "bone morphogenetic protein 10"}, "7")
+    assert n == 1 and g.entities[0].name == "pulmonary arterial hypertension" and "PAH" in g.entities[0].synonyms
+    assert g.entities[1].name == "BMP10" and g.relations[0].target == "pulmonary arterial hypertension"
+    assert g.entities[0].merged == ["PAH | abbreviation defined in PMID 7"]
+
+
+def test_entity_rows_merge_by_ontology_id_and_resolve_existing():
+    from app.graph.extractor import EntityX
+    from app.graph.writer import RESOLVE, entity_rows
+    ents = [EntityX("Estrogen", "Drug", xrefs={"mesh_id": "D004967", "mesh_label": "Estrogens"}),
+            EntityX("Estrogens", "Drug", xrefs={"mesh_id": "D004967", "mesh_label": "Estrogens"}),
+            EntityX("HFrEF", "Condition", xrefs={"mesh_id": "D006333", "mesh_label": "Heart Failure"}),
+            EntityX("HFpEF", "Condition", xrefs={"mesh_id": "D006333", "mesh_label": "Heart Failure"})]
+    rows, id_of = entity_rows(ents)
+    assert len(rows) == 3  # estrogen pair merged; HFrEF/HFpEF stay apart
+    est = next(r for r in rows if "estrogen" in r["keys"])
+    assert est["keys"] == ["estrogen", "estrogens"] and est["merge_ids"] == ["MESH:D004967"]
+    assert "Estrogens | same MESH:D004967" in est["merged"]
+    assert id_of[("Drug", "Estrogens")] == id_of[("Drug", "Estrogen")]
+
+    seen = []
+    def read(cypher, rows):
+        seen.append(cypher)
+        return [{"req": r["id"], "ids": ["ENT:oestrogen"]} for r in rows if "MESH:D004967" in r["merge_ids"]]
+    rows2, id_of2 = entity_rows(ents, read)
+    assert seen == [RESOLVE] and id_of2[("Drug", "Estrogen")] == "ENT:oestrogen"
+    assert id_of2[("Condition", "HFrEF")] == "ENT:hfref"
+
+
+def test_merge_plan_layers():
+    from app.graph.merge_entities import plan
+    nodes = [
+        {"eid": "1", "labels": ["Drug"], "types": None, "degree": 3, "pmids": ["9"],
+         "props": {"name": "Estrogen", "id": "MESH:D004967", "mesh_id": "D004967", "mesh_label": "Estrogens"}},
+        {"eid": "2", "labels": ["Drug"], "types": None, "degree": 1, "pmids": ["9"],
+         "props": {"name": "Estrogens", "id": "MESH:D004967", "mesh_id": "D004967", "mesh_label": "Estrogens"}},
+        {"eid": "3", "labels": ["Condition"], "types": None, "degree": 2, "pmids": ["5"],
+         "props": {"name": "PAH", "id": "LOCAL:condition:pah"}},
+        {"eid": "4", "labels": ["Condition"], "types": None, "degree": 5, "pmids": ["6"],
+         "props": {"name": "Pulmonary arterial hypertension", "id": "MESH:D000081029"}},
+        {"eid": "5", "labels": ["Condition"], "types": None, "degree": 1, "pmids": ["5", "8"],
+         "props": {"name": "AS", "id": "LOCAL:condition:as"}},
+        {"eid": "6", "labels": ["Gene"], "types": None, "degree": 1, "pmids": ["5"],
+         "props": {"name": "PAH", "id": "HGNC:8582", "hgnc": "HGNC:8582"}},
+    ]
+    defs = {"5": {"PAH": "pulmonary arterial hypertension", "AS": "aortic stenosis"}, "8": {"AS": "ankylosing spondylitis"}}
+    groups, report = plan(nodes, defs)
+    by = {g["row"]["name"]: g for g in groups}
+    assert by["Estrogen"]["olds"] == ["2"] and by["Estrogen"]["layers"] == ["ontology id"]
+    pah = by["Pulmonary arterial hypertension"]
+    assert pah["olds"] == ["3"] and pah["layers"] == ["abbreviation"] and "PAH" in pah["row"]["synonyms"]
+    assert "PAH | abbreviation defined in PMID 5" in pah["row"]["merged"] and pah["row"]["keys"] == ["pulmonary arterial hypertension"]
+    assert by["PAH"]["olds"] == [] and by["PAH"]["row"]["etype"] == "Gene"  # the gene is never expanded
+    assert by["AS"]["olds"] == [] and report["abbreviation_conflicts"] == [
+        {"name": "AS", "long_forms": ["ankylosing spondylitis", "aortic stenosis"]}]

@@ -307,7 +307,7 @@ def verify_claims(svc, claims: list[Claim], chunks: list[dict], max_calls: int =
     for chunk_ids, group in by_size:
         passages = [by_chunk[cid] for cid in chunk_ids if cid in by_chunk]
         try:
-            out = svc.llm.structured(VERIFY_SYSTEM, _verify_prompt(group, passages), tool_name="verify_claims",
+            out = svc.llm.structured(VERIFY_SYSTEM, _verify_prompt(group, passages), tool_name="verify_scope_claims",
                                      schema=VERIFY_SCHEMA, max_tokens=1500, model=svc.llm.extraction_model)
             calls += 1
         except Exception as exc:  # a failed check must never fail the answer: leave the claims unchecked

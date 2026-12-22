@@ -14,6 +14,7 @@ further articles are kept after them.
 from __future__ import annotations
 
 import contextvars
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -22,11 +23,14 @@ from typing import Any
 from ..core import decisions
 from ..core.tracing import span
 from ..db import mongo
+from ..models_ml.reranker import rerank_status_now
 from ..services import Services
 from . import scope
 from .fusion import rrf
 from .graph_retriever import graph_retrieve
 from .hybrid_retriever import hybrid_search
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -44,10 +48,45 @@ class Retrieval:
     context_tokens: int = 0
     off_topic: bool = False  # not a biomedical question: no evidence is gathered and no answer is generated
     off_topic_subject: str = ""
+    rerank_status: dict[str, Any] = field(default_factory=dict)
 
 
 def _unique_pmids(chunks: list[dict]) -> list[str]:
     return list(dict.fromkeys(c["pmid"] for c in chunks))
+
+
+def enrich_graph_facts(svc: Services, facts: list[dict]) -> list[dict]:
+    """Attach the full source chunk text to each graph fact for traceable UI display."""
+    chunk_ids = list(dict.fromkeys(f.get("chunk_id") for f in facts if f.get("chunk_id")))
+    passages = {
+        c["chunk_id"]: c.get("text", "")
+        for c in svc.db[mongo.CHUNKS].find(
+            {"chunk_id": {"$in": chunk_ids}},
+            {"chunk_id": 1, "text": 1},
+        )
+    }
+    return [{**f, "passage_text": passages.get(f.get("chunk_id", ""), "")} for f in facts]
+
+
+def dedupe_chunks(chunks: list[dict]) -> list[dict]:
+    """Keep each passage once. Chunk ID is authoritative; text is a fallback for legacy records."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for c in chunks:
+        passage_id = c.get("chunk_id") or c.get("_id")
+        if passage_id:
+            key = f"id:{passage_id}"
+        else:
+            key = "text:" + "\n".join((
+                str(c.get("pmid") or ""),
+                str(c.get("section") or ""),
+                str(c.get("section_title") or ""),
+                str(c.get("text") or ""),
+            ))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
 
 
 def diversify(ranked: list[dict], top_k: int, per_article: int) -> list[dict]:
@@ -101,6 +140,13 @@ def expand_to_full_articles(svc: Services, top: list[dict], n_articles: int, bud
         v.sort(key=lambda c: (c.get("order", 0), c.get("chunk_id", "")))
 
     scores = {c["chunk_id"]: c.get("rerank_score") for c in top}
+    article_scores: dict[str, float] = {}
+    for pmid in lead:
+        article_scores[pmid] = max(
+            (float(c["rerank_score"]) for c in top
+             if c["pmid"] == pmid and c.get("rerank_score") is not None),
+            default=None,
+        )
     out: list[dict] = []
     used = 0
     full: list[str] = []
@@ -109,7 +155,13 @@ def expand_to_full_articles(svc: Services, top: list[dict], n_articles: int, bud
         cost = sum(toks(c) for c in article)
         if article and used + cost <= budget:
             for c in article:
-                c["rerank_score"] = scores.get(c["chunk_id"])
+                score = scores.get(c["chunk_id"])
+                if score is not None:
+                    c["rerank_score"] = float(score)
+                    c["rerank_score_source"] = "passage"
+                elif article_scores[pmid] is not None:
+                    c["rerank_score"] = article_scores[pmid]
+                    c["rerank_score_source"] = "article"
                 c["full_article"] = True
             out.extend(article)
             used += cost
@@ -124,9 +176,11 @@ def expand_to_full_articles(svc: Services, top: list[dict], n_articles: int, bud
 
 
 def retrieve(svc: Services, question: str, filters: dict | None = None, use_graph: bool = True,
-             rerank: bool = True, top_k: int | None = None, candidates: int | None = None) -> Retrieval:
+             rerank: bool = True, top_k: int | None = None, candidates: int | None = None,
+             full_article_top_n: int | None = None) -> Retrieval:
     s = svc.settings
     top_k, candidates = top_k or s.rerank_top_k, candidates or s.retrieve_candidates
+    full_article_top_n = s.full_article_top_n if full_article_top_n is None else max(0, full_article_top_n)
     filters = dict(filters or {})
     timings: dict[str, float] = {}
 
@@ -192,15 +246,32 @@ def retrieve(svc: Services, question: str, filters: dict | None = None, use_grap
         fused = diversify([pool[i] for i, _ in rrf(rankings, k=60)], candidates, s.candidate_chunks_per_article)
         lap("search", t)
         t = time.time()
+        rerank_run_status: dict[str, Any] = {}
         if rerank and fused:
             scores = svc.reranker.score(question, [f"[{c.get('section_title') or c['section']}] {c['text']}" for c in fused])
             for c, sc in zip(fused, scores, strict=True):
                 c["rerank_score"] = float(sc)
-            ranked = sorted(fused, key=lambda c: -c["rerank_score"])
+                c["rerank_score_source"] = "passage"
+            ranked = sorted(fused, key=lambda c: (
+                -c["rerank_score"],
+                str(c.get("pmid") or ""),
+                str(c.get("section") or ""),
+                str(c.get("chunk_id") or c.get("_id") or ""),
+            ))
         else:
             ranked = fused
+        rerank_run_status = rerank_status_now() if rerank and fused else {
+            "backend": "none" if rerank else "disabled", "model": "none", "api_calls": 0,
+            "cache_hits": 0, "cache_only": False,
+        }
         lap("rerank", t)
-        top = diversify(ranked, top_k, s.max_chunks_per_article)
+        top = diversify(ranked, max(top_k, s.min_passages), s.max_chunks_per_article)
+        resolved_passage_count = len(top)
+        if resolved_passage_count < s.min_passages:
+            log.warning(
+                "retrieval passage floor not met: resolved=%s min=%s rerank=%s top_k=%s candidates=%s",
+                resolved_passage_count, s.min_passages, rerank, top_k, candidates,
+            )
         # A graph fact is only as good as the passage it came from. The fact goes to Claude either way, so if the
         # reranker drops its chunk the answer cites a finding whose surrounding text was never shown - and the
         # article it belongs to cannot be chosen for a full read. Put those passages back.
@@ -211,16 +282,18 @@ def retrieve(svc: Services, question: str, filters: dict | None = None, use_grap
                 have.add(cid)
         full_pmids: list[str] = []
         context_tokens = sum((c.get("token_count") or len(c.get("text", "").split())) for c in top)
-        if s.full_article_top_n > 0 and top:
+        if full_article_top_n > 0 and top:
             t = time.time()
-            top, full_pmids, context_tokens = expand_to_full_articles(svc, top, s.full_article_top_n,
+            top, full_pmids, context_tokens = expand_to_full_articles(svc, top, full_article_top_n,
                                                                       s.context_token_budget)
             lap("full_articles", t)
+        top = dedupe_chunks(top)
         _attach_article_meta(svc, top)
         return Retrieval(question=question, chunks=top, candidates=fused, graph=g, mode=open_res["mode"],
                          pmids_pre_rerank=_unique_pmids(fused), pmids_post_rerank=_unique_pmids(ranked),
                          pmids_without_graph=_unique_pmids(open_res["chunks"]), timings=timings,
-                         full_article_pmids=full_pmids, context_tokens=context_tokens)
+                         full_article_pmids=full_pmids, context_tokens=context_tokens,
+                         rerank_status=rerank_run_status)
 
 
 def _mongo_post_filter(filters: dict) -> dict:

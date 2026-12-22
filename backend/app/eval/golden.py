@@ -38,6 +38,8 @@ SYNONYMS = {
     "permeability": ["barrier", "leak"], "vasoconstriction": ["vascular tone", "vasoconstrict", "vasospasm"],
     "adhesion molecules": ["vcam", "icam", "e selectin", "selectin"], "smad": ["smad2", "smad3"],
     "hfpef": ["preserved ejection fraction"], "sglt2": ["sodium glucose cotransporter 2", "gliflozin"],
+    "rv": ["right ventricular", "right ventricle"], "lvef": ["ejection fraction", "lv ef"], "hf": ["heart failure"],
+    "ecm": ["extracellular matrix"], "er": ["estrogen receptor", "esr1", "er alpha", "er beta"],
 }
 
 

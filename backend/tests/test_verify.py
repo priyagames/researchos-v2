@@ -130,7 +130,7 @@ def test_verify_answer_reports_each_mode(svc):
     assert rep.defects["selection"] == 1 and gaps == []  # the gap repeats the answer's own finding
     assert rep.claim_support_rate == 0.0 and rep.checked == 2
     assert rep.defects_per_100_claims == 250.0   # 5 defects over 2 claims
-    assert svc.llm.calls.count("verify_claims") == 1  # both claims cite the same passage: one call
+    assert svc.llm.calls.count("verify_scope_claims") == 1  # both claims cite the same passage: one call
 
 
 def test_answer_carries_the_accuracy_checks(ingested):
@@ -143,7 +143,7 @@ def test_answer_carries_the_accuracy_checks(ingested):
     assert set(res.accuracy["defects"]) == set(DEFECT_MODES)
     assert res.defects_per_100_claims is not None
     assert "verify" in res.retrieval_debug["timings"]
-    assert ingested.llm.calls.count("verify_claims") >= 1
+    assert ingested.llm.calls.count("verify_scope_claims") >= 1
 
 
 def test_claim_verify_off_skips_the_model_call_but_keeps_the_free_checks(ingested):
@@ -151,7 +151,7 @@ def test_claim_verify_off_skips_the_model_call_but_keeps_the_free_checks(ingeste
     from app.generation.answer import answer_question
     calls = len(ingested.llm.calls)
     res = answer_question(ingested, "Does empagliflozin reduce cardiac fibrosis?", store=False)
-    assert "verify_claims" not in ingested.llm.calls[calls:]
+    assert "verify_scope_claims" not in ingested.llm.calls[calls:]
     assert res.claim_support_rate is None  # nothing was checked for scope
     assert res.accuracy["defects"]["absence"] == 0  # the free checks still ran
 

@@ -62,9 +62,18 @@ class FakeLLM:
         if tool_name == "question_entities":
             return {"entities": [{"name": "empagliflozin", "label": "Drug", "synonyms": []},
                                  {"name": "cardiac fibrosis", "label": "Condition", "synonyms": []}]}
+        if tool_name == "answer_plan":
+            return {"aspects": [{"aspect": "empagliflozin and cardiac fibrosis", "keywords": "fibrosis",
+                                 "query": "empagliflozin cardiac fibrosis"}]}
+        if tool_name == "verify_scope_claims":
+            numeric_ids = [int(n) for n in re.findall(r"^(\d+)\. ", user, re.M)]
+            check_results = [{"id": i, "verdict": self.claim_verdict, "missing_qualifier": ""} for i in numeric_ids]
+            return {"checks": check_results}
         if tool_name == "verify_claims":
-            ids = [int(n) for n in re.findall(r"^(\d+)\. ", user, re.M)]
-            return {"checks": [{"id": i, "verdict": self.claim_verdict, "missing_qualifier": ""} for i in ids]}
+            claims = re.findall(r"^### (C\d+)\nCLAIM: (.*)$", user, re.M)
+            verdicts = [{"id": i, "support": "no" if "UNSUPPORTED" in claim else "yes", "reason": "test"}
+                        for i, claim in claims]
+            return {"verdicts": verdicts}
         if tool_name == "answer":
             keys = re.findall(r"\[PMID:[^\]]+\]", user)
             first = next((k for k in keys if "900002" in k), keys[0] if keys else "")

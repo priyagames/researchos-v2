@@ -12,6 +12,7 @@ Per question:
 With LANGSMITH_API_KEY set, the run is a LangSmith experiment on the dataset `<LANGSMITH_PROJECT>-questions`
 (see eval/langsmith_eval.py), with the metrics above plus LLM-judge groundedness and answer relevance.
     python -m app.eval.run_eval --compare CLAUDE_MODEL=claude-sonnet-5-5   # second experiment, same dataset
+    python -m app.eval.run_eval --pack ../data/input/researchos_evals.json  # knowledge pack + 0-2 rubric judge
 Outputs data/reports/eval_<date>.md and .xlsx (one row per question, with verdict and comment columns).
 """
 from __future__ import annotations
@@ -48,6 +49,7 @@ def cache_key(question: str, use_graph: bool, svc) -> str:
     parts = [question, str(use_graph), svc.llm.answer_model, s.embed_model, s.rerank_backend, s.effective_rerank_model,
              str(s.rerank_top_k), str(s.retrieve_candidates), str(s.max_chunks_per_article),
              str(s.full_article_top_n), str(s.context_token_budget), PROMPT_VERSION,
+             f"plan={s.answer_plan},aspects={s.aspect_search},check={s.citation_check}",
              corpus_fingerprint(svc.db)]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -57,6 +59,39 @@ def evidence_text(r) -> str:
     facts = " ".join(f"{f.get('source')} {f.get('rel')} {f.get('target')} {f.get('evidence') or ''}"
                      for f in (r.graph.get("facts") or [])[:25])
     return " ".join(c.get("text", "") for c in r.chunks) + " " + facts
+
+
+JUDGE_EVIDENCE_CHARS = 160_000  # ~40K tokens: the cited passages always fit; ~$0.004 per judge call with Haiku 5.5
+
+
+def judge_evidence(r, citations: list[dict], limit: int = JUDGE_EVIDENCE_CHARS, db=None) -> str:
+    """Evidence for the LLM judges, labelled exactly like the answer's citations ("[PMID:x §Section]"), with the
+    passages the answer CITED first, then the rest of what it was given, until `limit`. Without labels a judge
+    cannot check citation correctness, and a plain prefix of the evidence hides most of what the answer used."""
+    by_id = {c["chunk_id"]: c for c in r.chunks}
+    wanted = list(dict.fromkeys(cid for cit in citations or [] for cid in (cit.get("chunk_ids") or [])))
+    missing = [cid for cid in wanted if cid not in by_id]
+    if missing and db is not None:  # e.g. a cached answer whose retrieval today returns other passages
+        from ..db import mongo
+        for c in db[mongo.CHUNKS].find({"chunk_id": {"$in": missing}},
+                                       {"chunk_id": 1, "pmid": 1, "section": 1, "section_title": 1, "text": 1}):
+            by_id[c["chunk_id"]] = c
+    cited = [cid for cid in wanted if cid in by_id]
+    order = cited + [cid for cid in by_id if cid not in set(cited)]
+    parts, used = [], 0
+    for cid in order:
+        c = by_id[cid]
+        block = f"[PMID:{c['pmid']} §{c.get('section_title') or c.get('section') or ''}]" \
+                f"{' (cited)' if cid in cited else ''}\n{c.get('text', '')}"
+        if used + len(block) > limit:
+            if cid in cited:  # never drop a cited passage silently: cut it instead
+                parts.append(block[: max(0, limit - used)])
+            break
+        parts.append(block)
+        used += len(block) + 2
+    facts = [f"[graph fact PMID:{f.get('pmid')}] {f.get('source')} {f.get('rel')} {f.get('target')}: "
+             f"{f.get('evidence') or ''}" for f in (r.graph.get("facts") or [])[:25]]
+    return "\n\n".join(parts + facts)
 
 
 def in_process_ask(use_cache: bool = True, svc=None) -> Callable[..., dict]:
@@ -85,10 +120,16 @@ def in_process_ask(use_cache: bool = True, svc=None) -> Callable[..., dict]:
         if key:
             hit = cache.find_one({"_id": key})
             if hit:
-                return {**hit["result"], "_cached": True}
+                res = {**hit["result"], "_cached": True}
+                if not res.get("_judge_evidence"):  # cached before labelled judge evidence existed: rebuild it
+                    # (retrieval reuses the saved entity/rerank decisions, so this is nearly free)
+                    res["_judge_evidence"] = judge_evidence(retrieve(svc, question, use_graph=use_graph),
+                                                            res.get("citations") or [], db=svc.db)
+                return res
         r = retrieve(svc, question, use_graph=use_graph)
         out = asdict(answer_question(svc, question, use_graph=use_graph, retrieval=r))
         out["_evidence_text"] = evidence_text(r)
+        out["_judge_evidence"] = judge_evidence(r, out.get("citations") or [], db=svc.db)
         if key:
             from datetime import datetime
             cache.replace_one({"_id": key}, {"_id": key, "result": out, "created_at": datetime.now(UTC)}, upsert=True)
@@ -151,6 +192,12 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
                 "claim_support_rate": a.get("claim_support_rate"),
                 "defects_per_100_claims": a.get("defects_per_100_claims"),
                 "claims_checked": (a.get("accuracy") or {}).get("claims_checked", 0),
+                "citation_claims_checked": (a.get("citation_check") or {}).get("checked"),
+                "claims_removed": (a.get("citation_check") or {}).get("removed"),
+                "claims_partial": (a.get("citation_check") or {}).get("partial"),
+                "removed_claims": "; ".join(c["claim"] for c in (a.get("citation_check") or {}).get("removed_claims", [])),
+                "aspects_covered": _aspects_covered(a.get("aspects") or []),
+                "aspects_missing": "; ".join(x["aspect"] for x in a.get("aspects") or [] if x.get("covered") == "no"),
                 "abstract_only_used": len(a.get("abstract_only_pmids", [])),
                 "insufficient_evidence": a.get("insufficient_evidence"),
                 "conflicts": len(a.get("conflicts", [])),
@@ -189,15 +236,27 @@ def evaluate(questions: list[dict], ask: Callable[..., dict], variants: bool = T
     return rows
 
 
+def _aspects_covered(aspects: list[dict]) -> float | None:
+    scored = [{"yes": 1.0, "partial": 0.5, "no": 0.0}.get(a.get("covered")) for a in aspects]
+    scored = [x for x in scored if x is not None]
+    return round(sum(scored) / len(scored), 3) if scored else None
+
+
+def _all_keys(rows: list[dict]) -> list[str]:
+    return list(dict.fromkeys(k for r in rows for k in r))
+
+
 def _mean(vals) -> float | None:
     v = [x for x in vals if isinstance(x, (int, float))]
     return round(statistics.mean(v), 3) if v else None
 
 
 def aggregate(rows: list[dict]) -> dict:
-    keys = [k for k in rows[0] if k.startswith(("recall@", "golden_coverage", "t_", "defect_")) or k in
-            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "summary_coverage",
-             "claim_support_rate", "defects_per_100_claims")] if rows else []
+    keys = [k for k in _all_keys(rows) if (k.startswith(("recall@", "golden_coverage", "t_", "rubric_", "defect_"))
+                                           and not k.endswith(("_reason", "_rationale"))) or k in
+            ("citation_validity", "study_type_coverage", "latency_s", "cost_usd", "groundedness", "answer_relevance",
+             "claims_checked", "citation_claims_checked", "claims_removed", "claims_partial", "aspects_covered",
+             "claim_support_rate", "defects_per_100_claims", "summary_coverage")] if rows else []
     agg = {k: _mean(r.get(k) for r in rows) for k in keys}
     agg["questions"] = len(rows)
     # defect totals across the set: what a release is judged on, per mode
@@ -224,7 +283,7 @@ def write_report(rows: list[dict], agg: dict, out_dir: Path, has_ground_truth: b
     wb = Workbook()
     ws = wb.active
     ws.title = "Review"
-    cols = list(rows[0].keys()) if rows else []
+    cols = _all_keys(rows)  # every row's keys: a judge that failed on the first question must not hide the column
     front = ["q_id", "category", "question", "scientist_verdict", "scientist_comments", "answer"]
     cols = front + [c for c in cols if c not in front]
     ws.append(cols)
@@ -293,6 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-variants", action="store_true", help="skip the without-graph retrieval run")
     p.add_argument("--load", action="store_true", help="load questions from QUESTIONS_FILE (+ GOLDEN_FILE) first")
     p.add_argument("--golden", default=None, help="expected-answers PDF or text (default GOLDEN_FILE)")
+    p.add_argument("--pack", default=None, metavar="JSON",
+                   help="load a knowledge-pack eval set (e.g. data/input/researchos_evals.json) and run only its "
+                        "questions; adds the pack's 0-2 rubric judge in LangSmith experiments")
     p.add_argument("--retrieval-only", action="store_true",
                    help="no Claude answers: recall + golden coverage of the retrieved evidence (cheap tuning runs)")
     p.add_argument("--answer-model", default=None, help="override the answer model for this run")
@@ -312,7 +374,13 @@ def main(argv: list[str] | None = None) -> int:
         from .questions import load_questions_into_db
         print(load_questions_into_db(svc, s.questions_file, s.questions_sheet, s.articles_excel,
                                      golden_file=a.golden or s.golden_file))
-    qs = list(svc.db[mongo.EVAL_QUESTIONS].find({}).sort("source_row", 1))
+    pack = None
+    if a.pack:
+        from .knowledge_pack import load_pack_into_db
+        loaded = load_pack_into_db(svc, a.pack)
+        pack = loaded["pack"]
+        print(loaded)
+    qs = list(svc.db[mongo.EVAL_QUESTIONS].find({"pack": pack} if pack else {}).sort("source_row", 1))
     if a.questions:
         want = {x.strip() for x in a.questions.split(",")}
         qs = [q for q in qs if q["q_id"] in want]
@@ -332,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
                 "rerank_model": rs.effective_rerank_model if rs.rerank_backend == "llm" else "none",
                 "rerank_top_k": rs.rerank_top_k, "retrieve_candidates": rs.retrieve_candidates,
                 "max_chunks_per_article": rs.max_chunks_per_article,
-                "golden_key_points": any(q.get("golden_key_points") for q in qs),
+                "golden_key_points": any(q.get("golden_key_points") for q in qs), "pack": pack,
                 "ground_truth": qs[0].get("ground_truth", "none") if has_gt else "none"}
         ask = http_ask(a.api) if a.api else in_process_ask(use_cache=not a.no_cache, svc=run_svc)
         if use_ls:
@@ -364,7 +432,8 @@ COMPARE_ALLOWED = ("llm_provider", "claude_model", "claude_extraction_model", "g
                    "candidate_chunks_per_article", "full_article_top_n", "context_token_budget", "answer_max_tokens",
                    # --compare CLAIM_VERIFY=0 runs the same questions without the scope check, so its effect on
                    # defects AND on coverage can be read off one run instead of two
-                   "claim_verify", "claim_verify_max_calls")
+                   "claim_verify", "claim_verify_max_calls", "answer_plan", "aspect_search", "citation_check",
+                   "graph_fact_passages")
 
 
 def compare_services(svc, pairs: list[str]):

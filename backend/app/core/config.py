@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     rerank_backend: str = "llm"  # llm | none
     rerank_chunk_tokens: int = 300  # each candidate is cut to about this many tokens for the rerank call
     rerank_top_k: int = 15
+    min_passages: int = 23
     retrieve_candidates: int = 60
     max_chunks_per_article: int = 4  # diversity: at most this many context passages from one article (0 = no cap)
     candidate_chunks_per_article: int = 8  # diversity BEFORE reranking: one long article cannot fill the pool
@@ -62,6 +63,8 @@ class Settings(BaseSettings):
     # hard ceiling on the answer call's REAL input tokens: Haiku 5.5 bills a prompt over 100K tokens at 5x the input
     # price. Only when a prompt would exceed this are the lowest-ranked extra passages dropped (full articles never)
     answer_prompt_token_limit: int = 95000
+    # graph facts from articles with no passage in the evidence bring the passage they came from (0 = off)
+    graph_fact_passages: int = 8
     answer_max_tokens: int = 16000
     # accuracy checks (generation/verify.py). The quantity, absence, selection and strength checks are free and
     # always run; claim_verify adds the scope check, which re-reads each claim against its own passage alone
@@ -75,6 +78,12 @@ class Settings(BaseSettings):
     force_tool_choice: bool = True  # 0 skips the forced-tool attempt models like Sonnet 5.5 reject (saves one 400)
     scope_check_first: bool = False  # True: off-topic check alone first (cheapest for off-topic questions, slower)
     scope_check: bool = True  # one cheap call per question: answer off-topic questions without spending a full answer
+    # answer quality (generation/quality.py): each step fails open and can be switched off to compare
+    answer_plan: bool = True  # one cheap call (in parallel with retrieval): the parts a complete answer must cover
+    aspect_search: bool = True  # targeted search only for parts with no evidence at all (no extra LLM call)
+    aspect_search_max_chunks: int = 12
+    citation_check: bool = True  # check every cited claim against its passages; remove unsupported ones
+    citation_check_batch: int = 12  # claims per check call (calls run in parallel)
     extract_parallel: int = 4  # graph-extraction calls per article at once (results merged in order: same graph)
     extract_max_windows: int = 16  # graph extraction: windows of an article sent to the LLM (covers a whole article)
     max_job_cost_usd: float = 5.0  # an ingestion job stops once its estimated spend passes this (0 = no cap)

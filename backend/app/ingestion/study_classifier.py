@@ -16,16 +16,18 @@ STUDY_TYPES = ("human", "animal", "ex_vivo", "in_vitro", "review", "other")
 PATTERNS: dict[str, re.Pattern] = {
     "ex_vivo": re.compile(r"\bex[- ]vivo\b|langendorff|isolated (perfused )?(rat |mouse |human )?hearts?|"
                           r"explant(ed|s)?\b|organ bath|wire myograph|tissue slices?|(myocardial|cardiac) slices?|"
-                          r"isolated (aortic|arterial|vessel) rings?", re.I),
+                          r"isolated (aortic|arterial|vessel) rings?|primary (human |animal |mouse |rat )?(cells?|tissue|fibroblasts|cardiomyocytes|smooth muscle cells)|"
+                          r"PASMCs? (from|isolated)|tissue explant", re.I),
     "in_vitro": re.compile(r"\bin[- ]vitro\b|cell cultures?|cultured (cells|cardiomyocytes|fibroblasts|endothelial)|"
                            r"\bcell lines?\b|\bhuvecs?\b|\bipsc|induced pluripotent|h9c2|hl-1 cells|transfect(ed|ion)|"
-                           r"sirna[- ]?(mediated)?|primary (cardiac )?(fibroblasts|cardiomyocytes|endothelial cells)", re.I),
+                           r"sirna[- ]?(mediated)?|knockdown|overexpress(?:ion|ed)?|primary (cardiac )?(fibroblasts|cardiomyocytes|endothelial cells)", re.I),
     "animal": re.compile(r"\b(mice|mouse|murine|rats?|rodents?|rabbits?|pigs?|porcine|swine|sheep|ovine|canine|dogs?|"
                          r"zebrafish|primates?|macaques?|knockout|transgenic|c57bl|sprague[- ]dawley|wistar|apoe-/-|"
-                         r"ldlr-/-|transverse aortic constriction|\btac\b|coronary (artery )?ligation)\b", re.I),
+                         r"ldlr-/-|transverse aortic constriction|\btac\b|coronary (artery )?ligation|in vivo)\b", re.I),
     "human": re.compile(r"\b(patients?|participants?|subjects|volunteers|cohort|randomi[sz]ed|clinical trial|"
                         r"case[- ]control|cross-sectional|registry|enrolled|men and women|individuals|biobank|"
-                        r"genome-wide association|mendelian randomi[sz]ation|autopsy|biopsies)\b", re.I),
+                        r"genome-wide association|mendelian randomi[sz]ation|autopsy|biopsies|mutation frequenc(?:y|ies)|"
+                        r"penetrance|meta[- ]analysis of \d+ (?:patient|participant)|1550[- ]patient)\b", re.I),
     "review": re.compile(r"\b(systematic review|meta-analys[ie]s|narrative review|this review|we review|"
                          r"in this review|scoping review|state[- ]of[- ]the[- ]art review)\b", re.I),
 }
@@ -64,10 +66,8 @@ def classify_article(art: ParsedArticle, pub_types: list[str] | None = None, mes
 
 
 def classify_chunk(text: str, section: str, article_types: list[str]) -> str:
-    if "review" in article_types and section not in ("methods", "results"):
-        return "review"
     hits = detect(text)
-    candidates = [t for t in PRIORITY if t in hits and (t in article_types or section in ("methods", "results", "table", "figure"))]
+    candidates = [t for t in PRIORITY if t in hits]
     if candidates:
         return candidates[0]
     primary = [t for t in article_types if t != "other"]

@@ -53,8 +53,10 @@ class AskRequest(BaseModel):
     filters: Filters | None = None
     use_graph: bool = True
     rerank: bool = True
+    extra_coverage: bool = False
     conversation_id: str | None = Field(None, max_length=40)  # set for a follow-up question
     regenerate: bool = False  # ignore a stored answer to the same question
+    force_refresh: bool = False  # explicit cache-bypass alias for regenerate
 
 
 class SearchRequest(BaseModel):
@@ -192,8 +194,8 @@ def create_app(svc: Services | None = None, password: str | None = None, require
             out["llm"] = f"error: {type(exc).__name__}"
         out["config"] = {"llm_provider": s.llm_provider, "answer_model": s.answer_model,
                          "extraction_model": s.extraction_model, "embed_model": s.embed_model, "embed_dim": s.embed_dim,
-                         "rerank_backend": s.rerank_backend,
-                         "rerank_model": s.effective_rerank_model if s.rerank_backend == "llm" else "none",
+                         "rerank_backend": svc.settings.rerank_backend,
+                         "rerank_model": svc.settings.effective_rerank_model if svc.settings.rerank_backend == "llm" else "none",
                          "mongodb_db": s.mongodb_db, "neo4j_instance": s.neo4j_instance_name,
                          "langsmith": bool(s.langsmith_api_key.get_secret_value()) and s.langsmith_tracing,
                          "langsmith_project": s.langsmith_project}
@@ -211,15 +213,16 @@ def create_app(svc: Services | None = None, password: str | None = None, require
             raise HTTPException(404, "conversation not found")
         history = conv.history_for_prompt(svc.db, thread)
         out, cached = None, False
-        key = None if history else conv.answer_cache_key(svc, req.question, filters, req.use_graph, req.rerank)
+        key = None if history else conv.answer_cache_key(
+            svc, req.question, filters, req.use_graph, req.rerank, req.extra_coverage)
         with pricing.track() as spend:  # every model call made for THIS question: tokens and cost per step
-            if key and not req.regenerate:
+            if key and not (req.regenerate or req.force_refresh):
                 out = conv.cached_answer(svc, key)
                 cached = out is not None
             if out is None:
                 standalone = conv.rewrite_followup(svc.llm, history, req.question)
                 res = answer_question(svc, req.question, filters, use_graph=req.use_graph, rerank=req.rerank,
-                                      history=history, standalone=standalone)
+                                      history=history, standalone=standalone, extra_coverage=req.extra_coverage)
                 out = asdict(res)
                 if key and res.answer_id and not res.insufficient_evidence and res.answer.strip():
                     conv.remember_answer(svc, key, res.answer_id)
@@ -259,20 +262,25 @@ def create_app(svc: Services | None = None, password: str | None = None, require
 
     @app.post("/api/search")
     def search(req: SearchRequest):
-        from ..retrieval.pipeline import retrieve
+        from ..retrieval.pipeline import enrich_graph_facts, retrieve
         with pricing.track() as spend:
             r = retrieve(svc, req.query, _filters(req.filters), use_graph=req.use_graph, rerank=req.rerank,
                          top_k=req.top_k)
-        keep = ("chunk_id", "pmid", "section", "section_title", "study_type", "year", "text", "rerank_score", "score",
-                "article_title", "article_full_text", "full_article")
+        keep = ("chunk_id", "pmid", "section", "section_title", "study_type", "year", "text", "rerank_score",
+                "rerank_score_source", "score", "article_title", "article_full_text", "full_article")
         return {"chunks": [{k: c.get(k) for k in keep} for c in r.chunks], "mode": r.mode,
                 "full_article_pmids": r.full_article_pmids, "context_tokens": r.context_tokens,
                 "off_topic": r.off_topic,
-                "graph_facts": r.graph.get("facts", [])[:25], "usage": spend.summary(),
+                "graph_facts": enrich_graph_facts(svc, r.graph.get("facts", [])[:25]), "usage": spend.summary(),
                 "retrieval_debug": {"timings": r.timings, "full_article_pmids": r.full_article_pmids,
                                     "context_tokens": r.context_tokens, "context_chunks": len(r.chunks),
                                     "pmids_pre_rerank": r.pmids_pre_rerank,
-                                    "pmids_post_rerank": r.pmids_post_rerank, "pmids_without_graph": r.pmids_without_graph}}
+                                    "pmids_post_rerank": r.pmids_post_rerank, "pmids_without_graph": r.pmids_without_graph,
+                                    "rerank_backend": svc.settings.rerank_backend,
+                                    "rerank_model": svc.settings.effective_rerank_model if svc.settings.rerank_backend == "llm" else "none",
+                                    "rerank_top_k": svc.settings.rerank_top_k,
+                                    "rerank_requested": req.rerank,
+                                    "rerank_status": r.rerank_status}}
 
     # ---------- articles ----------
     @app.get("/api/articles")

@@ -153,6 +153,22 @@ A first question asked again with the same corpus, settings and model returns th
 re-ingestion or any setting change invalidates it, and `"regenerate": true` forces a fresh answer.
 History is shared by everyone who has the dashboard password (there are no per-user accounts yet).
 
+### Answer quality steps
+
+Three steps around answer generation (`app/generation/quality.py`), on by default. Each one fails open, so a
+broken step never blocks an answer.
+
+| Step | What it does | Cost / time |
+|---|---|---|
+| `ANSWER_PLAN` | splits the question into the parts a complete answer must cover; the answer reports each part's coverage | one small call, runs alongside retrieval |
+| `ASPECT_SEARCH` | a part with no evidence at all gets one targeted search (hybrid + rerank), adding up to `ASPECT_SEARCH_MAX_CHUNKS` passages | only when a part is uncovered; no LLM call |
+| `CITATION_CHECK` | checks every cited sentence, summary bullet and evidence row against the passages it cites; unsupported claims are removed and listed | parallel batches on the extraction model, ~5-10 s |
+
+Findings an article only cites from other work now go under "Reported in reviews and other work" (with their
+material in brackets); the material headings hold only studies the cited article performed. Answers carry
+`aspects` and `citation_check`; eval rows add `claims_removed`, `removed_claims` and `aspects_covered`.
+Compare with the steps off: `python -m app.eval.run_eval --pack ... --compare CITATION_CHECK=false`.
+
 ## 5. Evaluate (LangSmith)
 
 With `LANGSMITH_API_KEY` set, every LLM, embedding and rerank call is traced in the LangSmith project
@@ -175,6 +191,25 @@ Scores per question (in LangSmith and in `data/reports/eval_<date>.{md,xlsx}`):
 - **groundedness** (share of the answer's claims supported by the retrieved evidence) and **answer relevance**,
   judged by the cheap model (`EVAL_JUDGE_MODEL` to change it);
 - cost (USD, from token usage) and latency; verdict / comment columns for scientists in the workbook.
+
+### Knowledge-pack eval set (MVP 10 questions)
+
+The scientists' knowledge pack is a JSON eval file (`researchos_evals.json`, kept git-ignored in
+`data/input/` with the other question files): 10 cardiovascular questions, each with a reference framework,
+expert-chosen PMIDs, key points (required/optional, each with a short `match` phrase) and the pack's rubric.
+
+```bash
+python -m app.eval.run_eval --pack ../data/input/researchos_evals.json            # load + run only the pack
+python -m app.eval.run_eval --pack ../data/input/researchos_evals.json --questions RQ-03,RQ-08
+```
+
+Pack questions get the usual scores (recall against the expert PMIDs, key-point coverage via the `match`
+phrases, citation validity, ...) plus, in LangSmith experiments, a **rubric judge**
+(`app/eval/knowledge_pack.py`): retrieval relevance, coverage, citation correctness, evidence-type
+classification, contradiction handling and unsupported claims, each 0-2; hard fails (fabricated PMID/DOI/quote,
+current-state claims from static PDFs only, copying the reference); required key-point coverage; and
+`rubric_pass` (no hard fail, every dimension >= 1, mean >= 1.5, as set in the file). The reference answers are
+grading frameworks, not sources. The pack still requires scientists to audit every citation by hand.
 
 The /eval dashboard runs the same experiment and links to it. `--compare` accepts LLM, rerank and retrieval
 settings (`CLAUDE_MODEL`, `LLM_PROVIDER`, `GEMINI_MODEL`, `RERANK_MODEL`, `FULL_ARTICLE_TOP_N`, ...) but not

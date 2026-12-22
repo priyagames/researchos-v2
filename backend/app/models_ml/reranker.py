@@ -17,6 +17,7 @@ import logging
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Protocol
 
@@ -24,6 +25,11 @@ from ..core.config import Settings, get_settings
 from ..core.tracing import span
 
 log = logging.getLogger(__name__)
+
+rerank_status: ContextVar[dict | None] = ContextVar("rerank_status", default=None)
+
+def rerank_status_now() -> dict:
+    return dict(rerank_status.get() or {})
 
 
 class Reranker(Protocol):
@@ -81,10 +87,14 @@ class LLMReranker:
                 if sk in got_stored:
                     cached[k] = float(got_stored[sk])
         todo = [i for i, k in enumerate(keys) if k not in cached]
+        rerank_status.set({"backend": "llm", "model": self.name, "api_calls": 0,
+                           "cache_hits": len(keys) - len(todo), "cache_only": len(todo) == 0})
         if todo:
             passages = "\n\n".join(f"[{n}] {_clip(docs[i], self._tokens)}" for n, i in enumerate(todo))
             user = (f"Question: {query}\n\nPassages:\n{passages}\n\n"
                     f"Return a score for every passage id from 0 to {len(todo) - 1}.")
+            rerank_status.set({"backend": "llm", "model": self.name, "api_calls": 1,
+                               "cache_hits": len(keys) - len(todo), "cache_only": False})
             out = self._llm.structured(SYSTEM, user, tool_name="rerank_scores", schema=SCHEMA,
                                        max_tokens=60 + 16 * len(todo), model=self.name)
             got: dict[int, float] = {}
@@ -113,6 +123,8 @@ class NoReranker:
     name = "none"
 
     def score(self, query, docs):
+        rerank_status.set({"backend": "none", "model": "none", "api_calls": 0,
+                           "cache_hits": 0, "cache_only": False})
         return [float(-i) for i in range(len(docs))]  # preserves input order
 
 
@@ -123,10 +135,13 @@ class TracedReranker:
     def score(self, query, docs):
         with span("rerank", model=self.name, n=len(docs)) as sp:
             try:
-                return self.inner.score(query, docs)
+                result = self.inner.score(query, docs)
+                return result
             except Exception as exc:  # never fail a question because reranking failed
                 log.warning("rerank failed (%s); keeping fused order", exc)
                 sp.update(metadata={"rerank_failed": type(exc).__name__, "fallback": "fused order"})
+                rerank_status.set({"backend": "llm", "model": self.name, "api_calls": 0,
+                                   "cache_hits": 0, "cache_only": False, "failed": type(exc).__name__})
                 return NoReranker().score(query, docs)
 
 

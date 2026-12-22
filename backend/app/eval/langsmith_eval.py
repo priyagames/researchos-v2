@@ -8,6 +8,7 @@
     recall@5/10/15 (after rerank) against expected PMIDs / doc ids, citation validity, study-type coverage,
     golden key-point coverage, abstract-only reliance, cost and latency (from the row), and two LLM-judge
     scores: groundedness (is every claim supported by the retrieved evidence) and answer relevance.
+    Knowledge-pack questions (eval/knowledge_pack.py) are also scored on the pack's 0-2 rubric (rubric_*).
   It returns the rows (same shape as evaluate(), for the review workbook) and the experiment URL.
 The judge uses the cheap extraction model of the active provider unless EVAL_JUDGE_MODEL is set.
 """
@@ -17,6 +18,8 @@ import logging
 import os
 from collections.abc import Callable
 from typing import Any
+
+from .run_eval import JUDGE_EVIDENCE_CHARS
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +60,11 @@ def push_dataset(questions: list[dict], settings, ls=None) -> str:
         inputs = {"q_id": q["q_id"], "question": q["question"]}
         outputs = {"expected_pmids": q.get("expected_pmids") or [], "golden_key_points": q.get("golden_key_points") or [],
                    "expected_study_types": q.get("expected_study_types") or []}
+        if q.get("pack"):  # knowledge-pack questions also carry the reference framework and key points
+            outputs |= {"reference_answer": q.get("reference_answer") or "", "key_points": q.get("pack_key_points") or []}
         meta = {"q_id": q["q_id"], "category": q.get("category")}
+        if q.get("pack"):
+            meta |= {"pack": q["pack"], "tags": q.get("tags") or []}
         ex = existing.get(q["q_id"])
         if ex is None:
             new.append({"inputs": inputs, "outputs": outputs, "metadata": meta})
@@ -73,14 +80,15 @@ def _judge(llm, model: str | None, kind: str, question: str, answer: str, eviden
     if not answer.strip():
         return None
     if kind == "groundedness":
-        user = (f"Evidence the assistant was given:\n{evidence[:60000]}\n\nAnswer:\n{answer[:20000]}\n\n"
+        user = (f"Evidence the assistant was given (labelled like its citations; cited passages first):\n"
+                f"{evidence[:JUDGE_EVIDENCE_CHARS]}\n\nAnswer:\n{answer[:20000]}\n\n"
                 "Score the share of factual claims in the answer that the evidence supports.")
         schema = GROUNDED_SCHEMA
     else:
         user = f"Question:\n{question}\n\nAnswer:\n{answer[:20000]}\n\nScore how directly and completely it answers."
         schema = RELEVANCE_SCHEMA
     try:
-        out = llm.structured(JUDGE_SYSTEM, user, tool_name=f"judge_{kind}", schema=schema, max_tokens=800, model=model)
+        out = llm.structured(JUDGE_SYSTEM, user, tool_name=f"judge_{kind}", schema=schema, max_tokens=2000, model=model)
         score = max(0.0, min(1.0, float(out.get("score", 0))))
         comment = "; ".join(out.get("unsupported") or []) or out.get("reason") or ""
         return {"key": kind, "score": score, "comment": comment[:1000]}
@@ -126,9 +134,14 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
         raw = seen.get(out.get("question", ""), {})
         res = [r for r in (
             _judge(llm, judge_model, "groundedness", out.get("question", ""), out.get("answer", ""),
-                   raw.get("_evidence_text", "")),
+                   raw.get("_judge_evidence") or raw.get("_evidence_text", "")),
             _judge(llm, judge_model, "answer_relevance", out.get("question", ""), out.get("answer", ""), ""),
         ) if r]
+        q = by_id.get(out.get("q_id"), {})
+        if q.get("pack"):  # knowledge-pack rubric: six dimensions 0-2, hard fails, required key points, pass
+            from .knowledge_pack import rubric_judge
+            res += rubric_judge(llm, judge_model, q, out.get("answer", ""), raw.get("citations") or [],
+                                raw.get("_judge_evidence") or raw.get("_evidence_text", ""))
         return {"results": res}
 
     evaluators: list[Any] = [metrics]
@@ -142,8 +155,12 @@ def run_experiment(questions: list[dict], ask: Callable[..., dict], settings, *,
     for r in results:
         row = dict(r["run"].outputs or {})
         for er in (r.get("evaluation_results") or {}).get("results", []):
-            if er.key in ("groundedness", "answer_relevance") and er.score is not None:
+            if (er.key in ("groundedness", "answer_relevance") or er.key.startswith("rubric_")) and er.score is not None:
                 row[er.key] = er.score
+            if er.key == "rubric_hard_fail" and er.score:  # why it failed, for the review workbook
+                row["rubric_hard_fail_reason"] = getattr(er, "comment", "") or ""
+            elif er.key == "rubric_pass":
+                row["rubric_rationale"] = getattr(er, "comment", "") or ""
         rows.append(row)
     rows.sort(key=lambda x: order.get(x.get("q_id"), 1e9))
     url = None
