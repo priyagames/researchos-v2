@@ -285,8 +285,6 @@ details.form-section[open] > summary { margin-bottom: 12px; }
 details.usage { margin-top: 6px; }
 details.usage > summary { cursor: pointer; list-style-position: inside; }
 details.usage table { margin-top: 6px; font-size: 12px; }
-details.developer-details { margin-top: 8px; }
-
 /* direct vs indirect evidence table under each answer */
 details.evidence { margin-top: 12px; }
 details.evidence > summary { cursor: pointer; list-style-position: inside; }

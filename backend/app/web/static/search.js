@@ -505,13 +505,6 @@ function referenceView(a, citations = null) {
       c.unresolved ? el("span", { class: "hint" }, " — citation metadata not resolved") : null))));
 }
 
-function answerUsage(a) {
-  const rs = (a.retrieval_debug || {}).rerank_status;
-  if (a.cached) return a.original_usage ? usageView(a.original_usage, "(original answer; this view cost $0)", rs)
-    : el("div", { class: "meta usage" }, el("span", {}, "Served from history · $0"));
-  return usageView(a.usage, null, rs);
-}
-
 function metaLine(a) {
   const bd = Object.entries(a.study_type_breakdown || {}).map(([k, v]) => `${STUDY_LABELS[k] || k} ${v}`).join(" · ");
   const dbg = a.retrieval_debug || {};
@@ -527,32 +520,6 @@ function metaLine(a) {
     a.claim_support_rate == null ? null : el("span", {
       title: "Share of cited sentences re-checked against their own passage alone and found to carry the same scope",
     }, `claim support ${Math.round(a.claim_support_rate * 100)}% of ${(a.accuracy || {}).claims_checked || 0} checked`));
-}
-
-function developerDetails(a) {
-  const dbg = a.retrieval_debug || {};
-  const tm = dbg.timings || {};
-  const tmText = Object.entries(tm).map(([k, v]) => `${k} ${v}s`).join(" · ");
-  const rs = dbg.rerank_status;
-  const reranker = dbg.rerank_requested === false ? "reranking: disabled"
-    : dbg.rerank_backend === "llm" ? `reranking: LLM (${dbg.rerank_model || "configured model"})`
-    : "reranking: fused order";
-  const usage = a.cached && a.original_usage ? usageView(a.original_usage, "(original answer; this view cost $0)", rs)
-    : answerUsage(a);
-  return el("details", { class: "usage developer-details" },
-    el("summary", { class: "meta" }, el("span", {}, "Developer details")),
-    el("div", { class: "meta" },
-      el("span", {}, `model: ${a.model || "unknown"}`),
-      el("span", {}, `latency: ${a.latency_s ?? "—"}s`),
-      el("span", {}, `retrieval: ${a.retrieval_mode || "unknown"}`),
-      el("span", {}, reranker),
-      dbg.extra_coverage ? el("span", {}, "extra coverage: selected full articles") : null,
-      tmText ? el("span", {}, tmText) : null,
-      dbg.answer_prompt_tokens ? el("span", { title: "Input tokens of the answer call" },
-        `answer prompt ${dbg.answer_prompt_tokens_exact ? "" : "≈"}${dbg.answer_prompt_tokens.toLocaleString()} tokens`
-        + (dbg.passages_dropped_for_size ? ` (${dbg.passages_dropped_for_size} low-ranked passages left out)` : "")
-        + (dbg.answer_prompt_over_limit ? " ⚠ over the limit" : "")) : null),
-    usage);
 }
 
 function notices(a) {
@@ -597,7 +564,7 @@ function turnCard(a, i) {
     el("div", { class: "q" }, a.question),
     sub.length ? el("div", { class: "q-meta" }, sub.join(" · ")) : null,
     answerFirst, summaryBox, box, evidenceView(a), referenceView(a, cites), metaLine(a),
-    ...notices(a), developerDetails(a), actions);
+    ...notices(a), actions);
 }
 
 function renderThread() {
