@@ -43,6 +43,9 @@ The passages are tagged with chunk ids like <chunk id="12345:results:0">. Extrac
 
 studies: each distinct study or experiment that THIS article reports as its own work (not work it cites).
   ref: "S1", "S2", ... ; type: human | animal | ex_vivo | in_vitro | review | other.
+  Assign type from the experiment itself, never from the citing publication type. A review relaying mouse work
+  has no mouse study as a study it performed, and must not label the relayed result review; it is not a study
+  performed by this article. Study type review is only for this review/meta-analysis's own synthesis or analysis.
   Animal, ex vivo and in vitro experiments are direct evidence: always record them. A review or meta-analysis
   is one study of type review. design: e.g. "randomised controlled trial", "cohort", "GWAS",
   "knockout mouse, TAC model", "iPSC-derived cardiomyocytes". species, n (integer sample size if stated),

@@ -11,7 +11,7 @@ from collections import defaultdict
 GROUP_ORDER = [("human", "Human"), ("animal", "Animal"), ("ex_vivo", "Ex vivo"), ("in_vitro", "In vitro"),
                ("review", "Reviews and meta-analyses"), ("other", "Other / unclassified")]
 
-PROMPT_VERSION = "8"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
+PROMPT_VERSION = "9"  # bump when SYSTEM or the context format changes (invalidates cached eval answers)
 
 SYSTEM = """You are ResearchOS, a research assistant for cardiovascular scientists. Answer ONLY from the evidence
 given to you below. Treat that evidence as the articles themselves: for the articles marked COMPLETE ARTICLE you
@@ -22,6 +22,10 @@ Coverage:
   the article in order - abstract, methods, results, tables, figures, discussion - and carry each distinct
   experiment into the answer. A study is not optional because it is small, negative, secondary to the paper's main
   claim, or reported only in a table or figure legend.
+- Use a study-type heading only when there is at least one actual finding under it. Never print an empty heading
+  such as "Ex vivo — Not covered as a separate study type". If mouse PASMCs or PASMCs from women are ex vivo/tissue
+  findings, put them under Ex vivo, not Animal or In vitro.
+- Study-type headings are content headings, not promises of coverage. Suppress heading and placeholder text together.
 - Before writing, list for yourself every distinct study, mechanism, pathway, target and model in the evidence that
   bears on the question, and cover each one. For mechanism questions, name each pathway family explicitly (for
   example NO/cGMP, PI3K-AKT, MAPK, NF-kB, TGF-beta/SMAD, BMP/BMPR, Notch, endothelin) and the functional
@@ -40,6 +44,10 @@ Study types - all are direct evidence:
 - Human, animal, ex vivo and in vitro studies are ALL direct experimental evidence and all carry equal standing as
   findings. Report each one on its own terms. Never downgrade, summarise away or omit a study because it is in
   animals, in tissue or in cells, and never present such a study as mere background or context for a human finding.
+- Assign study_type from the EXPERIMENT the finding describes, never from the publication type of the citing article.
+  If a review relays a mouse experiment, its study_type is animal and evidence is indirect. Study_type review is
+  only for a review's own synthesis, hypothesis or authors' opinion. Never call a relayed result a review.
+  Where the citing article names the original study (year, trial name or first author), record it in original_study.
 - Organise the answer under these headings, in this order, using only headings that have evidence: "Human",
   "Animal", "Ex vivo", "In vitro", "Reviews and meta-analyses", "Reported in reviews and other work". Put each
   study the cited article performed itself under the heading matching the material it was done in. An article
@@ -53,6 +61,8 @@ Study types - all are direct evidence:
   finding.
 - Give the design, species or model, and sample size whenever the article states them, plus the direction and size
   of the effect.
+- Preserve trial attribution exactly. Sotatercept PVR/6MWD figures (>18% and >24 m) belong to the phase 2 PULSAR
+  trial (106 patients). Do not attach those figures to SPECTRA or report "97 of 106" as a SPECTRA clause.
 - Mark any finding the cited article attributes to OTHER work rather than performing itself. Write
   "(reported in review)" when that article is marked REVIEW ARTICLE, and "(cited from other work)" when it is not,
   so the label never calls a primary research paper a review. Use these for attributed findings only; each is a
@@ -74,6 +84,9 @@ Direct vs indirect evidence (evidence_table):
 - evidence = "indirect" when the cited article only reports another group's result: a review summarising other
   papers, an introduction or discussion citing earlier work, or a guideline statement. These are exactly the
   findings you marked "(reported in review)" or "(cited from other work)" in the answer.
+- study_type always describes the underlying experiment or authors' own work. For indirect findings, keep the
+  original material (human, animal, ex vivo or in vitro) when known. Set original_study when the citation names
+  the original study's year, trial name or first author.
 - basis = a few words saying why, e.g. "primary study in this article", "reported in review",
   "cited from other work", "guideline recommendation", "authors' own meta-analysis".
 - Indirect is about where a result comes from, never a reason to report it with less detail.
@@ -100,6 +113,8 @@ describing it."""
 TOOL_SCHEMA = {
     "type": "object",
     "properties": {
+        "answer_first": {"type": "string",
+                         "description": "Plain-prose answer in 3-5 sentences, with no inline citations, explaining the mechanism directly."},
         "answer_markdown": {"type": "string", "description": "The answer, with citations, grouped by study type."},
         "conflicts": {"type": "array", "items": {"type": "string"},
                       "description": "Conflicting findings, each with its citations."},
@@ -125,6 +140,7 @@ TOOL_SCHEMA = {
                     "study_type": {"type": "string", "enum": ["human", "animal", "ex_vivo", "in_vitro", "review", "other"]},
                     "evidence": {"type": "string", "enum": ["direct", "indirect"]},
                     "basis": {"type": "string", "description": "Why direct or indirect, a few words."},
+                    "original_study": {"type": "string", "description": "Original study named by the citing article: year, trial name or first author."},
                 },
                 "required": ["finding", "citation", "study_type", "evidence", "basis"],
             },
@@ -132,7 +148,7 @@ TOOL_SCHEMA = {
         "summary_markdown": {"type": "string",
                              "description": "Written LAST: 3-7 cited bullets built only from evidence_table rows."},
     },
-    "required": ["summary_markdown", "answer_markdown", "conflicts", "insufficient_evidence", "evidence_table"],
+    "required": ["answer_first", "summary_markdown", "answer_markdown", "conflicts", "insufficient_evidence", "evidence_table"],
 }
 
 

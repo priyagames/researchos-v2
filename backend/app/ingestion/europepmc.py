@@ -68,6 +68,28 @@ class EuropePMC:
         out.write_text(json.dumps(rec), encoding="utf-8")
         return rec
 
+    def batch_metadata(self, pmids: list[str], use_cache: bool = True) -> dict[str, dict]:
+        """Fetch core metadata for a batch of PMIDs and reuse the existing disk cache."""
+        unique = list(dict.fromkeys(str(pmid) for pmid in pmids if pmid and str(pmid).isdigit()))
+        uncached = [
+            pmid for pmid in unique
+            if not use_cache or not (self.raw / f"{pmid}.json").exists()
+        ]
+        if uncached:
+            query = " OR ".join(f"EXT_ID:{pmid}" for pmid in uncached)
+            r = self._get(f"{BASE}/search", query=query, format="json", resultType="core", pageSize=max(1, len(uncached)))
+            r.raise_for_status()
+            for rec in r.json().get("resultList", {}).get("result", []):
+                pmid = str(rec.get("pmid") or "")
+                if pmid:
+                    (self.raw / f"{pmid}.json").write_text(json.dumps(rec), encoding="utf-8")
+        out: dict[str, dict] = {}
+        for pmid in unique:
+            path = self.raw / f"{pmid}.json"
+            if path.exists():
+                out[pmid] = json.loads(path.read_text(encoding="utf-8"))
+        return out
+
     def fulltext_xml(self, pmcid: str, pmid: str, use_cache: bool = True) -> str | None:
         path = self.raw / f"{pmid}.xml"
         if use_cache and path.exists():

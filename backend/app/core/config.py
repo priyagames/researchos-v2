@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     rerank_backend: str = "llm"  # llm | none
     rerank_chunk_tokens: int = 300  # each candidate is cut to about this many tokens for the rerank call
     rerank_top_k: int = 15
+    min_passages: int = 23
     retrieve_candidates: int = 60
     max_chunks_per_article: int = 4  # diversity: at most this many context passages from one article (0 = no cap)
     candidate_chunks_per_article: int = 8  # diversity BEFORE reranking: one long article cannot fill the pool

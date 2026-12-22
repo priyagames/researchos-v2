@@ -16,6 +16,18 @@ def target(pmid, pmcid=None, row=1):
     return CorpusEntry(row, f"R{row}", None, pmid, pmcid, None, None, "none", "pending", "CC BY", ["Q6"], None, "test")
 
 
+def test_dedupe_chunks_prefers_passage_id_and_falls_back_to_text():
+    first = {"chunk_id": "1:results:0", "_id": "1:results:0", "pmid": "1", "text": "first"}
+    duplicate = {"chunk_id": "1:results:0", "_id": "1:results:0", "pmid": "1", "text": "same passage"}
+    legacy_duplicate = {"pmid": "2", "section": "abstract", "text": "legacy"}
+    legacy_copy = {"pmid": "2", "section": "abstract", "text": "legacy"}
+
+    assert rp.dedupe_chunks([first, duplicate, legacy_duplicate, legacy_copy]) == [
+        first,
+        legacy_duplicate,
+    ]
+
+
 @pytest.fixture
 def fake_hybrid(monkeypatch):
     """Atlas $vectorSearch/$search are not available in mongomock: rank by cosine on the stored vectors."""
@@ -231,8 +243,20 @@ def test_full_articles_are_read_whole(svc, fake_hybrid):
     assert [c["chunk_id"] for c in got] == [c["chunk_id"] for c in
                                             sorted(stored, key=lambda c: c.get("order", 0))]  # document order
     assert all(c.get("full_article") for c in got)
+    assert all(c.get("rerank_score") is not None for c in got)
+    assert any(c.get("rerank_score_source") == "article" for c in got)
     ctx = build_context(r.chunks, [])
     assert "COMPLETE ARTICLE PMID:900002" in ctx and "Further passages" in ctx
+
+
+def test_full_article_expansion_can_be_disabled_per_retrieval(svc, fake_hybrid):
+    Ingestor(svc).run([target("900002", "PMC900002")])
+    svc.settings.full_article_top_n = 1
+
+    r = rp.retrieve(svc, "Does empagliflozin reduce cardiac fibrosis?", full_article_top_n=0)
+
+    assert r.full_article_pmids == []
+    assert not any(c.get("full_article") for c in r.chunks)
 
 
 def test_full_article_budget_falls_back_to_passages(svc, fake_hybrid):

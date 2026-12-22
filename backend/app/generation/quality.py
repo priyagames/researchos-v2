@@ -137,6 +137,7 @@ def aspect_search(svc, aspects: list[dict], filters: dict | None, have: set[str]
             scores = svc.reranker.score(q, [f"[{c.get('section_title') or c.get('section')}] {c['text']}" for c in pool])
             for c, sc in zip(pool, scores, strict=True):
                 c["rerank_score"] = float(sc)
+                c["rerank_score_source"] = "passage"
             pool.sort(key=lambda c: -c["rerank_score"])
         except Exception as exc:
             log.warning("aspect rerank failed, using search order: %s", exc)

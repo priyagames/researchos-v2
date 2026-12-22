@@ -72,6 +72,12 @@ def test_study_classifier_keeps_all_types():
     assert classify_article(review, ["Review"]) == ["review"]
     human = ParsedArticle(abstract="We randomised 300 patients in a clinical trial.", blocks=[])
     assert "human" in classify_article(human)
+    assert classify_chunk("A 2018 mouse study used TAC.", "discussion", ["review"]) == "animal"
+    assert classify_chunk("The review authors conclude that therapy is beneficial.", "conclusion", ["review"]) == "review"
+    assert classify_chunk("PASMCs isolated from women showed reduced proliferation.", "results", ["human", "ex_vivo"]) == "ex_vivo"
+    assert "human" in classify_article(ParsedArticle(
+        abstract="Mutation frequency and disease penetrance were assessed in 1550 patients.",
+        blocks=[]))
 
 
 def test_link_parsing():
