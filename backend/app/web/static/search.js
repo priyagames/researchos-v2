@@ -563,18 +563,6 @@ function notices(a) {
   if ((a.conflicts || []).length) notes.push(`Conflicting evidence: ${a.conflicts.join(" · ")}`);
   if ((a.abstract_only_pmids || []).length) notes.push(`Relies on abstract-only articles: ${a.abstract_only_pmids.join(", ")}`);
   if ((a.invalid_citations || []).length) notes.push(`Removed citations not found in the retrieved context: ${a.invalid_citations.join(", ")}`);
-  const acc = a.accuracy || {};
-  for (const c of acc.flagged_claims || []) {
-    const why = c.verdict === "unsupported" ? "not stated in the passage it cites"
-      : c.defects.includes("quantity") ? "states a number that is in none of the passages it cites"
-        : c.defects.includes("strength") ? "claims more than its study design supports"
-          : c.missing_qualifier || "broader than the passage it cites";
-    notes.push(`Check this sentence (${why}): ${c.text}`);
-  }
-  for (const u of acc.ungrounded_scope || []) {
-    notes.push(`Scope blanked (${u.fields.join(", ")} not supported by the cited passage): ${u.finding}`);
-  }
-  for (const g of acc.dropped_gaps || []) notes.push(`Dropped from the gap list (the answer reports on it): ${g}`);
   return notes.map(n => el("div", { class: "notice" }, n));
 }
 
